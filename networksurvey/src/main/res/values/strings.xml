@@ -328,7 +328,7 @@
     <string name="road_sim">SIM %1$d</string>
     <string name="tool_tower_map_description">Cell sites, sectors, and live survey tracks</string>
     <string name="tool_speed_test_title">Server speed test</string>
-    <string name="tool_speed_test_description">Measure network speed with server-provided test nodes</string>
+    <string name="tool_speed_test_description">Measure download/upload speed against an HTTP, FTP or WebDAV server</string>
     <string name="wifi_title">Wi-Fi</string>
     <string name="bluetooth_title">Bluetooth</string>
     <string name="gnss_title">GNSS</string>

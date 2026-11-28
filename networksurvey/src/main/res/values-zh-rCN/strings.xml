@@ -280,7 +280,7 @@
     <string name="road_sim">卡 %1$d</string>
     <string name="tool_tower_map_description">基站与扇区分布、当前小区连线、实时轨迹打点</string>
     <string name="tool_speed_test_title">服务器测速</string>
-    <string name="tool_speed_test_description">从服务器获取节点，测量网络速率</string>
+    <string name="tool_speed_test_description">对 HTTP/FTP/WebDAV 服务器测量上下行速率</string>
     <string name="wifi_title">Wi-Fi</string>
     <string name="bluetooth_title">蓝牙</string>
     <string name="gnss_title">GNSS</string>
