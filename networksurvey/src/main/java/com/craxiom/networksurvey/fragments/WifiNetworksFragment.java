@@ -33,11 +33,9 @@ import com.craxiom.networksurvey.ui.main.SharedViewModel;
 import com.craxiom.networksurvey.ui.main.appbar.FragmentTopBarScroll;
 import com.craxiom.networksurvey.ui.wifi.WifiNetworksCompose;
 import com.craxiom.networksurvey.ui.wifi.model.WifiListViewModel;
-import com.craxiom.networksurvey.ui.wifi.model.WifiNetworkInfoList;
 import com.craxiom.networksurvey.util.PreferenceUtils;
 import com.google.android.material.snackbar.Snackbar;
 
-import java.util.ArrayList;
 import java.util.List;
 
 import timber.log.Timber;
@@ -47,8 +45,7 @@ import timber.log.Timber;
  * <p>
  * The UI is rendered with Jetpack Compose via {@code ui/wifi/WifiListScreen}; this fragment
  * retains the surrounding Android plumbing: service binding, scan-throttling detection,
- * Wi-Fi enable prompt, broadcast receiver, and the {@link SharedViewModel} update for the
- * Wi-Fi Spectrum screen.
+ * Wi-Fi enable prompt, and broadcast receiver.
  *
  * @since 0.1.2
  */
@@ -172,8 +169,7 @@ public class WifiNetworksFragment extends AServiceDataFragment implements IWifiS
     @Override
     public void onWifiBeaconSurveyRecords(List<WifiRecordWrapper> wifiBeaconRecords)
     {
-        // Legacy fragment bailed here when paused; mirror that so the Wi-Fi Spectrum screen
-        // (fed by updateSharedModelWifiNetworkList below) freezes in lockstep with the list.
+        // Legacy fragment bailed here when paused.
         if (viewModel != null && viewModel.getUiState().getValue().getUpdatesPaused())
         {
             return;
@@ -188,8 +184,6 @@ public class WifiNetworksFragment extends AServiceDataFragment implements IWifiS
                 {
                     viewModel.onScanResults(wifiBeaconRecords);
                 }
-
-                updateSharedModelWifiNetworkList(wifiBeaconRecords);
             } catch (Exception e)
             {
                 // IllegalStateExceptions are possible due to race conditions when the user
@@ -243,22 +237,6 @@ public class WifiNetworksFragment extends AServiceDataFragment implements IWifiS
 
         // Reset the last scan time so we don't falsely trigger the throttling dialog after resuming.
         if (paused) lastScanTime = System.currentTimeMillis();
-    }
-
-    /**
-     * Shared-model bridge for the Wi-Fi Spectrum screen unchanged logic, moved to a direct
-     * consumer of the callback list (no longer reading from a SortedList).
-     */
-    private void updateSharedModelWifiNetworkList(List<WifiRecordWrapper> wifiBeaconRecords)
-    {
-        FragmentActivity activity = getActivity();
-        if (activity == null) return;
-
-        List<WifiRecordWrapper> wifiNetworks = new ArrayList<>(wifiBeaconRecords);
-        WifiNetworkInfoList wifiNetworkInfoList = new WifiNetworkInfoList(wifiNetworks);
-
-        SharedViewModel sharedViewModel = new ViewModelProvider(activity).get(SharedViewModel.class);
-        sharedViewModel.updateWifiNetworkInfoList(wifiNetworkInfoList);
     }
 
     private void updateScanStatusFromWifiState()

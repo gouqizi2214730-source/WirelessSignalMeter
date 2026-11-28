@@ -27,7 +27,6 @@ import com.craxiom.networksurvey.R
 import com.craxiom.networksurvey.ui.component.PagerNavigationSpringSpec
 import com.craxiom.networksurvey.fragments.BLUETOOTH_DATA_KEY
 import com.craxiom.networksurvey.model.WifiNetwork
-import com.craxiom.networksurvey.ui.cellular.model.ServingCellInfo
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagViewModel
 import com.craxiom.networksurvey.ui.theme.NsTheme
 import com.craxiom.networksurvey.util.BatteryOptimizationHelper
@@ -67,32 +66,12 @@ fun MainCompose(
     LaunchedEffect(navigationEvent) {
         navigationEvent?.let { event ->
             when (event) {
-                is NavigationEvent.TowerMapSettings -> {
-                    mainNavController.navigate(NavOption.TowerMapSettings.name)
-                }
-
                 is NavigationEvent.SsidExclusionList -> {
                     mainNavController.navigate(NavOption.SsidExclusionList.name)
                 }
 
                 is NavigationEvent.Watchlist -> {
                     mainNavController.navigate(NavDrawerOption.Watchlist.name)
-                }
-
-                is NavigationEvent.Acknowledgments -> {
-                    mainNavController.navigate(NavOption.Acknowledgments.name)
-                }
-
-                is NavigationEvent.ProviderColorOverrides -> {
-                    mainNavController.navigate(NavOption.ProviderColorOverrides.name)
-                }
-
-                is NavigationEvent.TowerMap -> {
-                    mainNavController.currentBackStackEntry?.savedStateHandle?.set(
-                        ServingCellInfo.SUBSCRIPTION_KEY,
-                        event.servingCellInfo.subscriptionId
-                    )
-                    mainNavController.navigate(NavOption.TowerMap.name)
                 }
 
                 is NavigationEvent.WifiDetails -> {

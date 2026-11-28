@@ -5,12 +5,10 @@ import androidx.lifecycle.AndroidViewModel
 import com.craxiom.messaging.BluetoothRecordData
 import com.craxiom.networksurvey.model.WifiNetwork
 import com.craxiom.networksurvey.ui.cellular.model.ServingCellInfo
-import com.craxiom.networksurvey.ui.wifi.model.WifiNetworkInfoList
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import timber.log.Timber
 import javax.inject.Inject
 
 /**
@@ -18,14 +16,10 @@ import javax.inject.Inject
  * Some events carry data needed for the destination screen.
  */
 sealed class NavigationEvent {
-    data object TowerMapSettings : NavigationEvent()
-    data class TowerMap(val servingCellInfo: ServingCellInfo) : NavigationEvent()
     data class WifiDetails(val wifiNetwork: WifiNetwork) : NavigationEvent()
     data class BluetoothDetails(val bluetoothData: BluetoothRecordData) : NavigationEvent()
     data object SsidExclusionList : NavigationEvent()
     data object Watchlist : NavigationEvent()
-    data object Acknowledgments : NavigationEvent()
-    data object ProviderColorOverrides : NavigationEvent()
     data object Settings : NavigationEvent()
 }
 
@@ -74,16 +68,7 @@ class SharedViewModel @Inject constructor(application: Application) :
     val latestServingCellInfo: ServingCellInfo?
         get() = _latestServingCellInfo
 
-    @Volatile
-    private var _wifiNetworkList: WifiNetworkInfoList? = null
-    val wifiNetworkList: WifiNetworkInfoList?
-        get() = _wifiNetworkList
-
     // Navigation trigger functions
-    fun triggerNavigationToTowerMapSettings() {
-        _navigationEvent.value = NavigationEvent.TowerMapSettings
-    }
-
     fun triggerNavigationToSsidExclusionList() {
         _navigationEvent.value = NavigationEvent.SsidExclusionList
     }
@@ -92,38 +77,8 @@ class SharedViewModel @Inject constructor(application: Application) :
         _navigationEvent.value = NavigationEvent.Watchlist
     }
 
-    fun triggerNavigationToAcknowledgments() {
-        _navigationEvent.value = NavigationEvent.Acknowledgments
-    }
-
-    fun triggerNavigationToProviderColorOverrides() {
-        _navigationEvent.value = NavigationEvent.ProviderColorOverrides
-    }
-
     fun updateLatestServingCellInfo(servingCellInfo: ServingCellInfo) {
         _latestServingCellInfo = servingCellInfo
-    }
-
-    /**
-     * Triggers navigation to the Tower Map screen with the latest serving cell info.
-     * @return true if navigation was triggered, false if no serving cell info is available
-     */
-    fun triggerNavigationToTowerMap(): Boolean {
-        return _latestServingCellInfo?.let {
-            _navigationEvent.value = NavigationEvent.TowerMap(it)
-            true
-        } ?: run {
-            Timber.w("Cannot navigate to Tower Map - no serving cell info available")
-            false
-        }
-    }
-
-    /**
-     * Updates the WiFi network list.
-     * @param wifiNetworkInfoList The current WiFi network information list
-     */
-    fun updateWifiNetworkInfoList(wifiNetworkInfoList: WifiNetworkInfoList) {
-        _wifiNetworkList = wifiNetworkInfoList
     }
 
     fun triggerNavigationToWifiDetails(wifiNetwork: WifiNetwork) {
