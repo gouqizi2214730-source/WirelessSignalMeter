@@ -35,13 +35,6 @@
     <color name="general_tower_light">#606060</color>
     <color name="serving_cell_light">#005CBF</color>
     <color name="serving_cell_line">#80CFFF</color>
-    <color name="coverage_circle_red">#FF4444</color>
-    <color name="coverage_circle_green">#4CAF50</color>
-    <color name="coverage_circle_orange">#FF9800</color>
-    <color name="coverage_circle_purple">#9C27B0</color>
-    <color name="coverage_circle_yellow">#FFEB3B</color>
-    <color name="coverage_circle_cyan">#00BCD4</color>
-    <color name="coverage_circle_white">#FFFFFF</color>
     <color name="airtag_purple">#BA68C8</color>
     <color name="battery_warning_background">#FFF8E1</color>
     <color name="battery_paused_background">#FFEBEE</color>

@@ -394,19 +394,12 @@
     <!-- Wi-Fi 网络列表 -->
 	<string name="wifi_scan_status_disabled">Wi-Fi 已禁用</string>
     <string name="dbm_value">%1$s dBm</string>
-    <string name="content_description_pause_wifi_network_scan_ui_updates">暂停 Wi-Fi 网络扫描界面更新</string>
     <!-- Wi-Fi 重新设计：列表界面 -->
-	<string name="wifi_mode_flat_bssid">扁平 · BSSID</string>
-    <string name="wifi_mode_group_by_ssid">按 SSID 分组</string>
-    <string name="wifi_list_scan_number">扫描 #%1$d</string>
-    <string name="wifi_list_ap_count">AP 数量：%1$d</string>
     <plurals name="wifi_ap_count">
         <item quantity="other">%1$d 个 AP</item>
     </plurals>
     <string name="wifi_hidden_ssid_placeholder">&lt;隐藏 SSID&gt;</string>
     <string name="wifi_hidden_network_a11y">隐藏网络</string>
-    <string name="wifi_sort_pill_label">%1$s ↕</string>
-    <string name="wifi_sort_pill_content_description">排序方式：%1$s。点击更改。</string>
     <string name="wifi_unknown_vendor">未知厂商</string>
     <string name="wifi_randomized_mac">随机 MAC</string>
     <string name="wifi_tag_passpoint">Passpoint</string>
@@ -514,9 +507,6 @@
     <string name="wifi_scan_interval_description">扫描 Wi-Fi 网络的速率（单位：秒）。较小的数值会降低电池续航。</string>
     <string name="bluetooth_scan_interval_title">蓝牙扫描间隔</string>
     <string name="bluetooth_scan_interval_description">扫描蓝牙设备的速率（单位：秒）。由于 BLE（10 秒）和经典蓝牙（12 秒）扫描时长，最小值为 23 秒。较小的数值会降低电池续航。</string>
-    <plurals name="bluetooth_scan_interval_below_minimum">
-        <item quantity="other">蓝牙扫描间隔必须至少为 %d 秒。数值已调整为最小值。</item>
-    </plurals>
     <string name="gnss_scan_interval_title">GNSS 扫描间隔</string>
     <string name="gnss_scan_interval_description">扫描 GNSS 卫星的速率（单位：秒）。较小的数值会降低电池续航。</string>
     <string name="device_status_scan_interval_title">设备状态消息间隔</string>
@@ -535,23 +525,8 @@
     <string name="allow_intent_control_description">允许其他应用开始或停止录制</string>
     <string name="allow_intent_control_summary_on">其他应用可以开始和停止录制</string>
     <string name="allow_intent_control_summary_off">已关闭外部录制控制</string>
-    <string name="tower_map_config_title">基站地图配置</string>
     <string name="tower_map_no_towers_in_area">该区域未发现基站</string>
     <string name="tower_map_no_serving_cell_tower">未找到服务小区基站</string>
-    <string name="coverage_area_category_title">服务小区覆盖</string>
-    <string name="display_coverage_area_title">显示服务小区覆盖</string>
-    <string name="display_coverage_area_summary_on">服务小区覆盖将显示在地图上</string>
-    <string name="display_coverage_area_summary_off">服务小区覆盖不会显示在地图上</string>
-    <string name="coverage_circle_color_title">覆盖圆颜色</string>
-    <string name="coverage_circle_color_dialog_title">选择覆盖圆颜色</string>
-    <string name="coverage_circle_opacity_title">覆盖圆填充透明度</string>
-    <string name="coverage_circle_opacity_summary">调整覆盖圆填充的透明度（0%% = 无填充，100%% = 实心填充）</string>
-    <string name="keep_screen_on_title">保持基站地图屏幕常亮</string>
-    <string name="keep_screen_on_summary_on">查看基站地图时屏幕将保持常亮</string>
-    <string name="keep_screen_on_summary_off">屏幕将在无操作后正常熄灭</string>
-    <string name="show_zoom_controls_title">显示缩放控件</string>
-    <string name="show_zoom_controls_summary_on">地图上显示放大/缩小按钮</string>
-    <string name="show_zoom_controls_summary_off">隐藏放大/缩小按钮（使用捏合手势）</string>
     <string name="pref_file_location_output_title">位置</string>
     <string name="privacy_policy">隐私政策</string>
     <string name="privacy_policy_preference_summary">点击此处查看隐私政策</string>
@@ -679,19 +654,13 @@
     <string name="gnss_measurement_status_ready">正在成功跟踪 GNSS 测量值</string>
     <string name="gnss_status_unknown">未知状态回调</string>
     <string name="ok">确定</string>
-    <string name="channel">信道</string>
     <string name="open_tower_map">打开基站地图</string>
     <string name="qr_code">二维码</string>
     <string name="open_wifi_spectrum">打开 Wi-Fi 频谱视图</string>
     <string name="cancel">取消</string>
     <!-- 探测监视器界面 -->
-<string name="survey_statistics_header">探测统计</string>
-    <string name="records_captured_label">已捕获记录</string>
-    <string name="help_dialog_title">了解记录计数</string>
-    <string name="help_dialog_total_count">本次测量任务已采集的记录总数。</string>
     <string name="help_dialog_both_counts">• <b>已捕获记录：</b>正在保存到文件或发送到服务器的探测记录总数。包含所有数据，无论质量如何。\n\n• <b>待上传记录：</b>符合上传至众包数据库质量标准的数据。\n\n应用的筛选条件：\n  - GPS 精度 &lt; 100 米\n  - 设备在两次记录间移动距离 &gt; 35 米\n  - 记录必须包含完整的基站/网络信息\n\n为何存在差异？上传数据库需要高质量数据以确保基站/网络地图的准确性。</string>
     <string name="help_dialog_upload_only">这显示已准备好上传到 OpenCelliD 和 BeaconDB 等众包数据库的记录。\n\n仅统计高质量记录：\n  - GPS 精度 &lt; 100 米\n  - 设备自上次位置后移动距离 &gt; 35 米\n  - 完整的基站/网络信息\n\n记录经过筛选以保证数据库质量。</string>
-    <string name="help_dialog_got_it">知道了</string>
     <!-- 电池优化 -->
 <string name="battery_optimization_title">重要提示：禁用电池优化</string>
     <string name="battery_optimization_message">Android 的电池优化可能在采集时停止无线无忧，尤其是在屏幕关闭时。</string>
@@ -700,20 +669,11 @@
     <string name="battery_optimization_dont_show_again">不再显示此消息</string>
     <string name="battery_optimization_go_to_settings">前往设置</string>
     <string name="battery_optimization_later">稍后</string>
-    <string name="battery_optimization_settings_summary_enabled">点击禁用电池优化以提高探测可靠性</string>
-    <string name="battery_optimization_settings_summary_disabled">电池优化已禁用 - 探测将可靠运行</string>
     <string name="battery_optimization_settings_title">电池优化</string>
     <!-- 流队列管理 -->
 <string name="streaming_queue_limit_title">流队列限制</string>
     <string name="streaming_queue_limit_mdm_description">在暂停扫描前最大的待处理消息数。设置为 0 以禁用（无限制队列）。有效范围：0-100000。用于在网络连接较差时防止内存不足崩溃。</string>
     <!-- 队列限制警告对话框 -->
-<string name="disable_queue_limit_title">禁用队列限制？</string>
-    <string name="disable_queue_limit_message">当网络慢或不可用时，禁用队列限制将允许无限数量的消息排队。如果连接问题持续存在，这可能导致应用因内存耗尽而崩溃。\n\n您确定要禁用限制吗？</string>
-    <string name="disable_queue_limit_confirm">禁用</string>
-    <string name="high_queue_limit_title">队列限制过高</string>
-    <string name="high_queue_limit_message">超过 50,000 的队列限制可能会对某些设备造成内存压力。建议值为 20,000。\n\n继续使用此设置吗？</string>
-    <string name="high_queue_limit_use_recommended">使用推荐值</string>
-    <string name="high_queue_limit_keep_value">保留当前值</string>
     <!-- 电池管理 -->
 <string name="battery_pause_title">低电量时暂停扫描</string>
     <string name="battery_pause_description">滑动设置电池电量阈值，当电量达到该阈值时所有探测操作将暂停。设置为 0 可禁用暂停。充电后，当电池电量回升至该阈值以上时，操作将自动恢复。</string>
@@ -747,17 +707,7 @@
     <string name="confirm_clear_exclusion_list_message">您确定要从排除列表中移除所有 SSID 吗？</string>
     <string name="wifi_exclusion_info">被排除的 SSID 将不会保存到文件或上传到数据库</string>
     <!-- 提供商颜色覆盖 -->
-<string name="provider_colors_category_title">提供商颜色</string>
-    <string name="provider_color_overrides_title">颜色覆盖</string>
-    <string name="provider_color_overrides_summary">为蜂窝网络提供商分配自定义颜色</string>
-    <string name="provider_color_overrides_info">在地图上自定义提供商颜色。您也可以点击基站详情中的提供商颜色点来直接设置颜色。</string>
-    <string name="provider_color_add_title">添加颜色覆盖</string>
     <string name="provider_color_default_label">默认：%s</string>
-    <string name="provider_color_mcc_hint">MCC</string>
-    <string name="provider_color_mnc_hint">MNC</string>
-    <string name="provider_color_empty_state">暂无颜色覆盖。点击 + 添加，或在基站详情中点击提供商的颜色点。</string>
-    <string name="confirm_clear_overrides_title">清除所有覆盖？</string>
-    <string name="confirm_clear_overrides_message">这将重置所有提供商颜色为默认值。</string>
     <string name="provider_color_reset_to_default">重置为默认</string>
     <string name="mcc_mnc_format">MCC-MNC：%1$s-%2$s</string>
     <string name="selected">已选中</string>
@@ -792,108 +742,11 @@
     <string name="manufacturer_info_content_description">关于制造商来源</string>
     <string name="manufacturer_disagreement_hint">关于此设备的来源信息不一致。点击信息图标了解原因。</string>
     <!-- PLMN 查询界面 -->
-<string name="plmn_lookup_drawer_title">PLMN 查询</string>
     <string name="plmn_lookup_drawer_description">通过 MCC-MNC 或名称查询运营商和国家/地区</string>
-    <string name="plmn_mode_search">搜索</string>
-    <string name="plmn_mode_resolve">解析 MCC-MNC</string>
-    <string name="plmn_lookup_search_placeholder">国家/地区、运营商、ISO、MCC…</string>
-    <string name="plmn_clear_search_a11y">清除搜索</string>
-    <string name="plmn_lookup_results_meta_label">结果：</string>
-    <string name="plmn_lookup_live_label">实时搜索</string>
-    <string name="plmn_lookup_empty_line1">没有匹配的 PLMN。</string>
-    <string name="plmn_lookup_empty_line2">请尝试输入国家/地区名称、运营商品牌或 MCC</string>
-    <plurals name="plmn_lookup_n_operators">
-        <item quantity="other">%1$d 个运营商</item>
-    </plurals>
-    <string name="plmn_lookup_plmn_label">PLMN %1$s</string>
-    <string name="plmn_lookup_copied_toast">已复制 PLMN</string>
-    <string name="plmn_lookup_truncated_hint">仅显示前几条结果。请细化条件以缩小范围。</string>
-    <string name="plmn_lookup_offline">无法连接到查询服务。请检查您的网络连接。</string>
-    <string name="plmn_lookup_transient_failure">查询服务暂时不可用。请稍后重试。</string>
-    <string name="plmn_sort_mcc_mnc">MCC-MNC</string>
-    <string name="plmn_sort_country">国家/地区</string>
-    <string name="plmn_sort_provider">提供商</string>
-    <string name="plmn_sort_label">排序：%1$s</string>
-    <string name="plmn_sort_sheet_title">排序方式</string>
-    <string name="plmn_group_expand">展开运营商</string>
-    <string name="plmn_group_collapse">折叠运营商</string>
-    <string name="plmn_lookup_search_field_a11y">PLMN 搜索</string>
-    <string name="plmn_lookup_mcc_field_a11y">移动国家码</string>
-    <string name="plmn_lookup_mnc_field_a11y">移动网络码</string>
-    <string name="plmn_row_open_details">打开 PLMN 详情</string>
-    <string name="plmn_help_description">PLMN 字段信息</string>
     <!-- PLMN 详情界面 -->
-<string name="plmn_details_title">PLMN 详情</string>
-    <string name="plmn_details_no_value">-</string>
-    <string name="plmn_details_section_identifiers">标识符</string>
-    <string name="plmn_details_section_provider">提供商</string>
-    <string name="plmn_details_section_location">位置</string>
-    <string name="plmn_details_copied_toast">已复制到剪贴板</string>
-    <string name="plmn_field_plmn">PLMN</string>
-    <string name="plmn_field_mcc">MCC</string>
-    <string name="plmn_field_mnc">MNC</string>
-    <string name="plmn_field_tadig">TADIG</string>
-    <string name="plmn_field_brand">品牌</string>
-    <string name="plmn_field_operator">运营商</string>
-    <string name="plmn_field_brand_operator">品牌 / 运营商</string>
-    <string name="plmn_field_country">国家/地区</string>
-    <string name="plmn_field_region">地区</string>
-    <string name="plmn_subtitle_plmn">组合的 MCC+MNC 标识符</string>
-    <string name="plmn_subtitle_mcc">移动国家码</string>
-    <string name="plmn_subtitle_mnc">移动网络码</string>
-    <string name="plmn_subtitle_tadig">用于漫游结算的 GSMA 运营商标识符</string>
-    <string name="plmn_subtitle_brand">手机上显示的面向消费者的名称</string>
-    <string name="plmn_subtitle_operator">拥有网络的特许法人实体</string>
-    <string name="plmn_subtitle_brand_operator">消费者品牌和持牌运营商（此网络中相同）</string>
     <!-- PLMN 信息底部抽屉 -->
-<string name="plmn_info_sheet_title">关于 PLMN 字段</string>
-    <string name="plmn_info_section_plmn">PLMN</string>
-    <string name="plmn_info_plmn_desc">公共陆地移动网络。MCC + MNC 组合，用于全球唯一标识移动网络。</string>
-    <string name="plmn_info_section_codes">MCC 和 MNC</string>
-    <string name="plmn_info_mcc_desc">移动国家码。3 位数字，标识国家/地区（例如 310 代表美国，262 代表德国）。</string>
-    <string name="plmn_info_mnc_desc">移动网络码。2-3 位数字，标识国家/地区内的运营商。</string>
-    <string name="plmn_info_section_brand_operator">品牌与运营商的区别</string>
-    <string name="plmn_info_brand_label">品牌</string>
-    <string name="plmn_info_brand_desc">手机上可见的消费者品牌名称（例如 Verizon、T-Mobile、德国电信）。</string>
-    <string name="plmn_info_operator_label">运营商</string>
-    <string name="plmn_info_operator_desc">拥有频谱并运营网络的特许法人实体（例如 Verizon Wireless）。</string>
-    <string name="plmn_info_section_tadig">TADIG</string>
-    <string name="plmn_info_tadig_desc">转帐帐户数据交换组。5 字符的 GSMA 标识符（3 字符国家代码 + 2 字符运营商代码，例如 Verizon Wireless 的 USAVZ）。用于漫游结算文件；当 MCC/MNC 对发生变化或被共享时，可作为稳定的运营商键使用。</string>
     <!-- OUI 查询界面 -->
-<string name="oui_lookup_drawer_title">OUI 查询</string>
     <string name="oui_lookup_drawer_description">查询 MAC 地址对应的制造商</string>
-    <string name="oui_lookup_search_placeholder">输入 MAC 地址</string>
-    <string name="oui_lookup_clear_content_description">清除 MAC 地址</string>
-    <string name="oui_lookup_search_content_description">搜索</string>
-    <string name="oui_lookup_empty_title">查询 MAC 地址</string>
-    <string name="oui_lookup_empty_body">输入前 6 个十六进制字符或完整地址以识别制造商。</string>
-    <plurals name="oui_lookup_partial_remaining">
-        <item quantity="other">还需要 %d 个十六进制字符</item>
-    </plurals>
-    <string name="oui_lookup_section_vendor">厂商</string>
-    <string name="oui_lookup_section_mac_address">MAC 地址</string>
-    <string name="oui_lookup_legend_oui">OUI 前缀</string>
-    <string name="oui_lookup_legend_nic">NIC 后缀</string>
-    <string name="oui_lookup_copy_vendor">复制厂商</string>
-    <string name="oui_lookup_copy_clip_label">厂商</string>
-    <string name="oui_lookup_copy_toast">厂商已复制</string>
-    <string name="oui_lookup_not_found_title">未找到厂商匹配</string>
-    <string name="oui_lookup_not_found_body">OUI 数据库中不存在此 OUI 前缀。</string>
-    <string name="oui_lookup_randomized_title">随机地址</string>
-    <string name="oui_lookup_randomized_body">本地管理位已设置，表明是随机（私有）MAC。设备为保护隐私会定期更换此类地址。</string>
-    <string name="oui_lookup_randomized_pill">随机化</string>
-    <string name="oui_lookup_loading_label">正在查询…</string>
-    <string name="oui_lookup_offline_title">查询不可用</string>
-    <string name="oui_lookup_offline_body">OUI 查询当前不可用。请重新连接后重试。</string>
-    <string name="oui_lookup_disabled_user_title">查询已禁用</string>
-    <string name="oui_lookup_disabled_user_body">OUI 查询已关闭。</string>
-    <string name="oui_lookup_disabled_user_action">在设置中启用</string>
-    <string name="oui_lookup_disabled_admin_title">查询已禁用</string>
-    <string name="oui_lookup_disabled_admin_body">OUI 查询已被设备管理员禁用。</string>
-    <string name="oui_lookup_private_title">私有厂商</string>
-    <string name="oui_lookup_private_body">该厂商已在 IEEE 注册，但请求了隐私保护。</string>
-    <string name="oui_lookup_shared_block_title">共享厂商块</string>
-    <string name="oui_lookup_shared_block_body">此前缀被多个小型厂商块共享。仅凭 OUI 无法识别具体厂商。</string>
     <!-- 业务模块拓展 -->
     <string name="eng_param_title">工参管理</string>
     <string name="eng_param_description">导入和管理基站工参数据</string>

@@ -73,16 +73,6 @@
         <item>ALL</item>
     </string-array>
 
-    <string-array name="coverage_circle_color_labels">
-        <item>默认 (Blue)</item>
-        <item>Red</item>
-        <item>Green</item>
-        <item>Orange</item>
-        <item>Purple</item>
-        <item>Yellow</item>
-        <item>Cyan</item>
-        <item>White</item>
-    </string-array>
 
     <string-array name="measurement_unit_entries">
         <item>公制 (m, km, km/h)</item>
