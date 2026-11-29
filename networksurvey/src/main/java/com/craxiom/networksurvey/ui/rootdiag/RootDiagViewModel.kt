@@ -62,10 +62,53 @@ internal enum class RootDiagStatus {
     Checking, Unavailable, Denied, Starting, Unsupported, Running, Stopped,
 }
 
+/**
+ * Raw signaling PDU the collector attached as `pdu_hex` (#56). It holds unmasked
+ * identities, so [take] lifts it off the JSON before anything journals, exports or
+ * persists the record, and the bytes live only on the in-memory [DiagRecord].
+ * Kept as bytes rather than a hex String: a JVM String costs four bytes per PDU byte.
+ */
+internal class RawPdu(val bytes: ByteArray, val truncated: Boolean) {
+    fun hex(): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xff
+            out[i * 2] = HEX_DIGITS[v ushr 4]
+            out[i * 2 + 1] = HEX_DIGITS[v and 0x0f]
+        }
+        return String(out)
+    }
+
+    override fun equals(other: Any?): Boolean =
+        other is RawPdu && truncated == other.truncated && bytes.contentEquals(other.bytes)
+
+    override fun hashCode(): Int = 31 * bytes.contentHashCode() + truncated.hashCode()
+
+    companion object {
+        private const val HEX_DIGITS = "0123456789abcdef"
+
+        /** Removes `pdu_hex` / `pdu_truncated` from [value] and returns the decoded bytes. */
+        fun take(value: JSONObject): RawPdu? {
+            val hex = value.remove("pdu_hex") as? String
+            val truncated = value.remove("pdu_truncated") == true
+            if (hex.isNullOrEmpty() || hex.length % 2 != 0) return null
+            val bytes = ByteArray(hex.length / 2)
+            for (i in bytes.indices) {
+                val hi = Character.digit(hex[i * 2], 16)
+                val lo = Character.digit(hex[i * 2 + 1], 16)
+                if (hi < 0 || lo < 0) return null
+                bytes[i] = ((hi shl 4) or lo).toByte()
+            }
+            return RawPdu(bytes, truncated)
+        }
+    }
+}
+
 internal data class DiagRecord(
     val id: Long, val receivedAt: Long, val data: JSONObject,
     val taskId: String? = if (data.isNull("task_id")) null else data.optString("task_id").takeIf(String::isNotBlank),
     val clockId: String? = if (data.isNull("clock_id")) null else data.optString("clock_id").takeIf(String::isNotBlank),
+    val rawPdu: RawPdu? = null,
 ) {
     val type = data.optString("type")
     val source = data.optString("src")
@@ -1241,6 +1284,8 @@ class RootDiagViewModel internal constructor(
         }
 
         private suspend fun receive(value: JSONObject) {
+            // Lift the raw PDU off first so no journal, task file or export below sees it.
+            val rawPdu = RawPdu.take(value)
             val now = SystemClock.elapsedRealtime()
             lastLineAt = now
             val receivedTime = System.currentTimeMillis()
@@ -1281,7 +1326,7 @@ class RootDiagViewModel internal constructor(
                 "qmdl" -> receiveQmdl(value)
                 "mr_sample", "neighbor_probe_sample", "unknown_layout", "layout_seen" -> Unit
                 "nr_ca_state" -> receiveCaState(value, now)
-                else -> receiveRadioRecord(value, messageRat, now, task, tasks)
+                else -> receiveRadioRecord(value, messageRat, now, task, tasks, rawPdu)
             }
         }
 
@@ -1461,9 +1506,10 @@ class RootDiagViewModel internal constructor(
             now: Long,
             task: SurveyTask?,
             tasks: SurveyTaskStore?,
+            rawPdu: RawPdu? = null,
         ) {
             nrCarriers.accept(value, now)
-            val record = DiagRecord(nextId++, now, value)
+            val record = DiagRecord(nextId++, now, value, rawPdu = rawPdu)
             when (record.type) {
                 "nas_release", "nas_pdu", "nas_qos", "nas_mm" -> receiveNas(record, rat)
                 in configurationTypes -> lastConfiguration[record.type] = record
@@ -2596,7 +2642,7 @@ private fun AndroidLteSinrReader.Sample.toDiagnosticJson() = JSONObject().apply 
 private val excludedDiagnosticKeys = setOf(
     "ncgi", "nci", "nci_hex", "cid", "ci", "tac", "call_id", "raw", "access",
     "reason_hdr", "reason", "dnn", "apn", "imsi", "imei", "tmsi", "ue_identity", "ue_identity_value",
-    "uper_hex", "decoded_tree", "decoded_tree_private",
+    "uper_hex", "pdu_hex", "decoded_tree", "decoded_tree_private",
     "from", "to", "contact", "via", "uri", "ip", "impu", "impi", "msisdn", "phone", "user", "p_asserted",
 )
 

@@ -669,6 +669,7 @@ static const char *msg_type(int nr, int ch, const uint8_t *m, int len) {
 
 /* The masked field tree is for the signaling page. Compact fields remain the signal page's input. */
 #include "sigdec.c"
+#include "signal_hex.h"
 
 static char g_signal_tree[262144];
 static char g_signal_tree_private[262144];
@@ -694,9 +695,18 @@ static void signal_json_string(int *offset, const char *value) {
 }
 
 static void emit_signaling(struct jb *j, const struct sd_out *out, const struct sd_out *private_out, int incomplete,
-                           const char *name, const char *nested_nas) {
+                           const char *name, const char *nested_nas, const uint8_t *pdu, int pdu_len) {
     int n = snprintf(g_signal_json, sizeof(g_signal_json), "%s,\"decode_incomplete\":%s",
                      j->b, incomplete ? "true" : "false");
+    /* Raw PDU for the copy action (#56). It carries unmasked identities, so the
+       app keeps it out of the journal and diagnostic export. */
+    if (pdu && pdu_len > 0) {
+        int truncated = 0;
+        n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"pdu_hex\":\"");
+        n += signal_hex_encode(g_signal_json + n, (int)sizeof(g_signal_json) - n - 64, pdu, pdu_len, &truncated);
+        g_signal_json[n++] = '"';
+        if (truncated) n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"pdu_truncated\":true");
+    }
     if (name && name[0]) {
         n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"display_msg\":");
         signal_json_string(&n, name);
@@ -1174,7 +1184,7 @@ static void emit_rrc_signaling(struct jb *j, int nr, int ch, int pci, const uint
     if (summary.mobility_flags) jb_add(j, ",\"mobility_command\":true");
     if (summary.target_pci_plus_one) jb_i(j, "target_pci", summary.target_pci_plus_one - 1);
     if (summary.reest_handover_failure) jb_add(j, ",\"reestablishment_cause\":\"handoverFailure\"");
-    emit_signaling(j, &out, &private_out, incomplete, summary.message, summary.nas);
+    emit_signaling(j, &out, &private_out, incomplete, summary.message, summary.nas, pdu, len);
 }
 
 enum { RRC_SEGMENT_LAST = 7 };
@@ -5794,7 +5804,7 @@ static void emit_nas(uint16_t code, const uint8_t *body, int len) {
     struct sd_out private_out = { g_signal_tree_private, 0, sizeof(g_signal_tree_private), 0 };
     int incomplete = nas_render(&out, pdu, remaining, !ul, 0, 0, 0) != 0 || out.trunc;
     if (strstr(out.b, "已隐藏")) nas_render(&private_out, pdu, remaining, !ul, 0, 0, 1);
-    emit_signaling(&j, &out, &private_out, incomplete, name, NULL);
+    emit_signaling(&j, &out, &private_out, incomplete, name, NULL, pdu, remaining);
     if (plain && type_offset < remaining) emit_nas_mobility(nr, ul, pd, pdu, remaining);
 }
 

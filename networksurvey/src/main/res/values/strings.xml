@@ -1540,6 +1540,9 @@
     <string name="diag_no_decoded_fields">No additional decoded fields</string>
     <string name="diag_decode_incomplete">Partial decode</string>
     <string name="diag_copy">Copy</string>
+    <string name="diag_copy_raw">Copy raw bytes</string>
+    <string name="diag_copy_raw_truncated">Copy raw bytes (first 64 KB)</string>
+    <string name="diag_copy_raw_private_warning">The raw bytes cannot be masked and may contain identities such as IMSI, TMSI or phone numbers. Copy anyway?</string>
     <string name="diag_close">Close</string>
     <string name="diag_waiting_data">Waiting for data</string>
     <string name="diag_last_observed">Last reported %1$s</string>
