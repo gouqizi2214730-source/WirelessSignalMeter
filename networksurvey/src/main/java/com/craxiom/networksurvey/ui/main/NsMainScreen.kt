@@ -25,8 +25,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import com.craxiom.networksurvey.R
 import com.craxiom.networksurvey.ui.component.PagerNavigationSpringSpec
-import com.craxiom.networksurvey.fragments.BLUETOOTH_DATA_KEY
-import com.craxiom.networksurvey.model.WifiNetwork
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagViewModel
 import com.craxiom.networksurvey.ui.theme.NsTheme
 import com.craxiom.networksurvey.util.BatteryOptimizationHelper
@@ -60,44 +58,6 @@ fun MainCompose(
         BatteryOptimizationHelper(activity ?: context)
     }
     var showBatteryDialog by remember { mutableStateOf(false) }
-
-    // Observe navigation events using modern Compose StateFlow pattern
-    val navigationEvent by viewModel.navigationEvent.collectAsStateWithLifecycle()
-    LaunchedEffect(navigationEvent) {
-        navigationEvent?.let { event ->
-            when (event) {
-                is NavigationEvent.SsidExclusionList -> {
-                    mainNavController.navigate(NavOption.SsidExclusionList.name)
-                }
-
-                is NavigationEvent.Watchlist -> {
-                    mainNavController.navigate(NavDrawerOption.Watchlist.name)
-                }
-
-                is NavigationEvent.WifiDetails -> {
-                    mainNavController.currentBackStackEntry?.savedStateHandle?.set(
-                        WifiNetwork.KEY,
-                        event.wifiNetwork
-                    )
-                    mainNavController.navigate(NavOption.WifiDetails.name)
-                }
-
-                is NavigationEvent.BluetoothDetails -> {
-                    mainNavController.currentBackStackEntry?.savedStateHandle?.set(
-                        BLUETOOTH_DATA_KEY,
-                        event.bluetoothData
-                    )
-                    mainNavController.navigate(NavOption.BluetoothDetails.name)
-                }
-
-                is NavigationEvent.Settings -> {
-                    mainNavController.navigate(NavDrawerOption.Settings.name)
-                }
-            }
-            // Clear the event after handling to prevent re-processing
-            viewModel.clearNavigationEvent()
-        }
-    }
 
     // Observe dialog events using modern Compose StateFlow pattern
     val dialogEvent by viewModel.dialogEvent.collectAsStateWithLifecycle()

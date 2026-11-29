@@ -2,26 +2,12 @@ package com.craxiom.networksurvey.ui.main
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
-import com.craxiom.messaging.BluetoothRecordData
-import com.craxiom.networksurvey.model.WifiNetwork
 import com.craxiom.networksurvey.ui.cellular.model.ServingCellInfo
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
-
-/**
- * Sealed class representing all possible navigation events in the app.
- * Some events carry data needed for the destination screen.
- */
-sealed class NavigationEvent {
-    data class WifiDetails(val wifiNetwork: WifiNetwork) : NavigationEvent()
-    data class BluetoothDetails(val bluetoothData: BluetoothRecordData) : NavigationEvent()
-    data object SsidExclusionList : NavigationEvent()
-    data object Watchlist : NavigationEvent()
-    data object Settings : NavigationEvent()
-}
 
 /**
  * Sealed class representing dialog events.
@@ -45,10 +31,6 @@ sealed class StartupDialog {
 class SharedViewModel @Inject constructor(application: Application) :
     AndroidViewModel(application) {
 
-    // Navigation events using StateFlow
-    private val _navigationEvent = MutableStateFlow<NavigationEvent?>(null)
-    val navigationEvent: StateFlow<NavigationEvent?> = _navigationEvent.asStateFlow()
-
     // Dialog events using StateFlow
     private val _dialogEvent = MutableStateFlow<DialogEvent?>(null)
     val dialogEvent: StateFlow<DialogEvent?> = _dialogEvent.asStateFlow()
@@ -68,41 +50,12 @@ class SharedViewModel @Inject constructor(application: Application) :
     val latestServingCellInfo: ServingCellInfo?
         get() = _latestServingCellInfo
 
-    // Navigation trigger functions
-    fun triggerNavigationToSsidExclusionList() {
-        _navigationEvent.value = NavigationEvent.SsidExclusionList
-    }
-
-    fun triggerNavigationToWatchlist() {
-        _navigationEvent.value = NavigationEvent.Watchlist
-    }
-
     fun updateLatestServingCellInfo(servingCellInfo: ServingCellInfo) {
         _latestServingCellInfo = servingCellInfo
     }
 
-    fun triggerNavigationToWifiDetails(wifiNetwork: WifiNetwork) {
-        _navigationEvent.value = NavigationEvent.WifiDetails(wifiNetwork)
-    }
-
-    fun triggerNavigationToBluetooth(bluetoothRecordData: BluetoothRecordData) {
-        _navigationEvent.value = NavigationEvent.BluetoothDetails(bluetoothRecordData)
-    }
-
-    fun triggerNavigationToSettings() {
-        _navigationEvent.value = NavigationEvent.Settings
-    }
-
     fun triggerBatteryOptimizationDialog() {
         _dialogEvent.value = DialogEvent.BatteryOptimization
-    }
-
-    /**
-     * Clear the current navigation event after it has been handled.
-     * This prevents the same event from being processed multiple times.
-     */
-    fun clearNavigationEvent() {
-        _navigationEvent.value = null
     }
 
     /**
