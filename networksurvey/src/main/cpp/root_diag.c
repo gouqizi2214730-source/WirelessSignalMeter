@@ -207,6 +207,7 @@ static void on_sig(int signo) {
 
 #include "diag_queue.c"
 #include "diag_recovery.h"
+#include "diag_event.h"
 #include "ims_logcat.c"
 #include "nr_csf_window.h"
 
@@ -239,6 +240,9 @@ static struct code_stat g_stats[MAX_CODES];
 static int g_nstats;
 static unsigned long g_total_pkts;
 static atomic_ulong g_dci_callbacks, g_dci_bad_frames;
+static atomic_int g_events_enabled = ATOMIC_VAR_INIT(0);
+static int g_events_partial, g_events_accepted, g_event_subscribe_rc = -1;
+static atomic_ulong g_event_callbacks, g_event_packets, g_event_bad_frames;
 static int64_t g_last_pkt_mono;
 
 struct neighbor_stat {
@@ -329,6 +333,12 @@ static void jb_f(struct jb *j, const char *k, double v) {
 static void jb_i(struct jb *j, const char *k, long long v) {
     if (v == NA_I) return;
     jb_add(j, ",\"%s\":%lld", k, v);
+}
+static void jb_hex(struct jb *j, const char *key, const uint8_t *data, int len, int max) {
+    jb_add(j, ",\"%s\":\"", key);
+    int count = len < max ? len : max;
+    for (int i = 0; i < count; i++) jb_add(j, "%02x%s", data[i], i + 1 < count ? " " : "");
+    jb_add(j, "\"");
 }
 static void jb_emit(struct jb *j) { jb_add(j, "}"); emit_locked(j->b); }
 
@@ -5954,8 +5964,46 @@ static void on_log(unsigned char *ptr, int len) {
     if (pos != len) atomic_fetch_add_explicit(&g_dci_bad_frames, 1, memory_order_relaxed);
 }
 static void on_event(unsigned char *data, int len) {
-    (void)data;
-    (void)len;
+    atomic_fetch_add_explicit(&g_event_callbacks, 1, memory_order_relaxed);
+    if (!data || len < 2 || !atomic_load_explicit(&g_events_enabled, memory_order_relaxed)) return;
+
+    int pos = 0;
+    struct diag_event_view event;
+    for (;;) {
+        int parsed = diag_event_next(data, len, &pos, &event);
+        if (parsed == 0) break;
+        if (parsed < 0) {
+            atomic_fetch_add_explicit(&g_event_bad_frames, 1, memory_order_relaxed);
+            static int warned;
+            pthread_mutex_lock(&g_mu);
+            if (warned++ < 3) {
+                struct jb j;
+                jb_init(&j, "unknown_layout");
+                jb_add(&j, ",\"code\":\"event\",\"ver\":\"0\",\"len\":%d,\"why\":\"event framing\"", len);
+                jb_hex(&j, "head", data, len, 32);
+                jb_emit(&j);
+            }
+            pthread_mutex_unlock(&g_mu);
+            return;
+        }
+    }
+
+    pos = 0;
+    pthread_mutex_lock(&g_mu);
+    while (diag_event_next(data, len, &pos, &event) > 0) {
+        atomic_fetch_add_explicit(&g_event_packets, 1, memory_order_relaxed);
+        const char *name = diag_event_name(event.id);
+        const char *rat = diag_event_rat(event.id);
+        struct jb j;
+        jb_init(&j, "event");
+        jb_add(&j, ",\"rat\":\"%s\",\"event\":\"%s\",\"msg\":\"%s\",\"display_msg\":\"%s\""
+                   ",\"src\":\"EVENT\",\"event_id\":%u,\"payload_len\":%u"
+                   ",\"time_raw\":%llu,\"time_bytes\":%u",
+               rat[0] ? rat : "EVENT", name, name, name, event.id, event.payload_len,
+               (unsigned long long)event.time_raw, event.time_bytes);
+        jb_emit(&j);
+    }
+    pthread_mutex_unlock(&g_mu);
 }
 
 static void emit_serving_locked(const struct serving *s) {
@@ -6028,6 +6076,17 @@ static void emit_status_locked(const char *state, int rc) {
         jb_add(&j, ",\"dci_details_mask\":{\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d,\"before_first_packet\":%s}",
                g_details_mask.count, g_details_mask.batch_rc, g_details_mask.accepted,
                g_live_details_before_first_packet ? "true" : "false");
+    if (g_event_subscribe_rc != -1) {
+        jb_add(&j, ",\"events_enabled\":%s,\"event_subscribe_rc\":%d"
+                   ",\"event_accepted\":%d,\"event_partial\":%s"
+                   ",\"event_callbacks\":%lu,\"event_packets\":%lu,\"event_bad_frames\":%lu",
+               atomic_load_explicit(&g_events_enabled, memory_order_relaxed) ? "true" : "false",
+               g_event_subscribe_rc, g_events_accepted,
+               g_events_partial ? "true" : "false",
+               atomic_load_explicit(&g_event_callbacks, memory_order_relaxed),
+               atomic_load_explicit(&g_event_packets, memory_order_relaxed),
+               atomic_load_explicit(&g_event_bad_frames, memory_order_relaxed));
+    }
     int recovery_attempts = atomic_load_explicit(&g_diag_recovery_attempts, memory_order_relaxed);
     int recovery_rc = atomic_load_explicit(&g_diag_recovery_last_rc, memory_order_relaxed);
     int64_t recovery_last_ms = atomic_load_explicit(&g_diag_recovery_last_ms, memory_order_relaxed);
@@ -6087,13 +6146,20 @@ typedef int (*fn_rel_client)(int *);
 typedef int (*fn_reg_stream)(void (*)(unsigned char *, int), void (*)(unsigned char *, int));
 typedef int (*fn_reg_stream_proc)(int, void (*)(unsigned char *, int), void (*)(unsigned char *, int));
 typedef int (*fn_log_cfg)(int, int, uint16_t *, int);
+typedef int (*fn_event_cfg)(int, int, int *, int);
 typedef int (*fn_support)(int, uint16_t *);
 #define DCI_OK 1001
 
 static void *g_lib;
 static fn_init p_init; static fn_deinit p_deinit; static fn_reg_client p_reg; static fn_rel_client p_rel;
-static fn_reg_stream p_stream; static fn_reg_stream_proc p_stream_proc; static fn_log_cfg p_logcfg; static fn_support p_support;
+static fn_reg_stream p_stream; static fn_reg_stream_proc p_stream_proc; static fn_log_cfg p_logcfg;
+static fn_event_cfg p_eventcfg; static fn_support p_support;
 static int g_client = -1, g_inited, g_enabled_count, g_neighbor_probes_enabled;
+static const int k_event_codes[] = {
+    1607, 1608, 1612, 1613, 1807, 1808, 2201,
+    3189, 3243, 3270, 3271, 3272, 3274, 3275, 3279, 3281,
+};
+#define N_EVENT_CODES ((int)(sizeof(k_event_codes) / sizeof(k_event_codes[0])))
 
 static void record_subscriptions(const uint16_t *codes, int count, int result) {
     pthread_mutex_lock(&g_mu);
@@ -6125,6 +6191,31 @@ static int dci_enable_logs(uint16_t *codes, int count, struct dci_mask_result *s
     return accepted;
 }
 
+static void dci_enable_events(void) {
+    if (!p_eventcfg) {
+        g_event_subscribe_rc = -2;
+        return;
+    }
+    if (g_client < 0) return;
+    int rc = p_eventcfg(g_client, 1, (int *)k_event_codes, N_EVENT_CODES);
+    int accepted = rc == DCI_OK ? N_EVENT_CODES : 0;
+    if (rc != DCI_OK) {
+        for (int i = 0; i < N_EVENT_CODES; i++) {
+            int event_id = k_event_codes[i];
+            int item_rc = p_eventcfg(g_client, 1, &event_id, 1);
+            if (item_rc == DCI_OK) accepted++;
+            else elog("event 0x%04X rejected (%d)", (unsigned)event_id, item_rc);
+        }
+    }
+    pthread_mutex_lock(&g_mu);
+    g_event_subscribe_rc = rc;
+    g_events_accepted = accepted;
+    g_events_partial = accepted > 0 && accepted < N_EVENT_CODES;
+    atomic_store_explicit(&g_events_enabled, accepted > 0, memory_order_relaxed);
+    pthread_mutex_unlock(&g_mu);
+    elog("diag_event_stream_config(ENABLE, %d events) -> %d; accepted %d", N_EVENT_CODES, rc, accepted);
+}
+
 static int dci_start(void) {
     const char *paths[] = { "/vendor/lib64/libdiag.so", "libdiag.so", "/system/vendor/lib64/libdiag.so", NULL };
     for (int i = 0; paths[i] && !g_lib; i++) {
@@ -6140,6 +6231,7 @@ static int dci_start(void) {
     p_stream = (fn_reg_stream)dlsym(g_lib, "diag_register_dci_stream");
     p_stream_proc = (fn_reg_stream_proc)dlsym(g_lib, "diag_register_dci_stream_proc");
     p_logcfg = (fn_log_cfg)dlsym(g_lib, "diag_log_stream_config");
+    p_eventcfg = (fn_event_cfg)dlsym(g_lib, "diag_event_stream_config");
     p_support = (fn_support)dlsym(g_lib, "diag_get_dci_support_list_proc");
     if (!p_init || !p_deinit || !p_reg || !p_rel || !p_logcfg || (!p_stream && !p_stream_proc)) { elog("required libdiag symbols missing"); return 3; }
     errno = 0;
@@ -6167,7 +6259,9 @@ static int dci_start(void) {
     elog("register dci stream -> %d", r);
     if (r != DCI_OK) return 6;
     g_enabled_count = N_LIVE_BASE;
-    return dci_enable_logs(g_codes, N_LIVE_BASE, &g_base_mask) ? 0 : 6;
+    if (!dci_enable_logs(g_codes, N_LIVE_BASE, &g_base_mask)) return 6;
+    dci_enable_events();
+    return 0;
 }
 
 static void dci_enable_optional_live(void) {
@@ -6221,6 +6315,15 @@ static void dci_resubscribe_base(int attempt) {
 }
 
 static void dci_stop(void) {
+    if (atomic_load_explicit(&g_events_enabled, memory_order_relaxed) && p_eventcfg && g_client >= 0) {
+        int disabled = 0;
+        for (int i = 0; i < N_EVENT_CODES; i++) {
+            int event_id = k_event_codes[i];
+            if (p_eventcfg(g_client, 0, &event_id, 1) == DCI_OK) disabled++;
+        }
+        elog("diag_event_stream_config(DISABLE) -> %d/%d", disabled, N_EVENT_CODES);
+        atomic_store_explicit(&g_events_enabled, 0, memory_order_relaxed);
+    }
     if (g_nr_ca_subscribe_attempted && g_nr_ca_subscribe_rc == DCI_OK && p_logcfg && g_client >= 0)
         p_logcfg(g_client, 0, &g_nr_ca_state_code, 1);
     if (g_neighbor_probes_enabled && p_logcfg && g_client >= 0)
