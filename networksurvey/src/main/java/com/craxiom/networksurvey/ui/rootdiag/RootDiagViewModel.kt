@@ -1107,6 +1107,8 @@ class RootDiagViewModel internal constructor(
         var previousCaPacket = ""
         var previousCaPacketAt = 0L
         var previousCaCounts = 0 to 0
+        private var lastChartSampleAt = 0L
+        private var lastAncillaryPublishAt = 0L
 
         init {
             processLedger.reset()
@@ -1191,14 +1193,20 @@ class RootDiagViewModel internal constructor(
                     readyAt?.let { now - it >= MODEM_WAIT_TIMEOUT } == true,
                 lastNeighborMeasurementAt = lastNeighborMeasurementAt.toMap(),
             )
-            publishOverlay(status, signalState.value.records)
-            publishCapability()
+            if (lastAncillaryPublishAt == 0L || now - lastAncillaryPublishAt >= ANCILLARY_PUBLISH_INTERVAL_MS) {
+                publishOverlay(status, signalState.value.records)
+                publishCapability()
+                lastAncillaryPublishAt = now
+            }
             if (status == RootDiagStatus.Running) {
-                for (rat in listOf("NR", "LTE")) {
-                    val record = metrics["serving:$rat"] ?: continue
-                    if (lastChartRecords.put(rat, record.id) != record.id) {
-                        val protocol = if (rat == "NR") CellularProtocol.NR else CellularProtocol.LTE
-                        chartFor(rat).recordSignal(protocol, record.data.optDouble("rsrp").takeIf { it.isFinite() }?.toInt())
+                if (lastChartSampleAt == 0L || now - lastChartSampleAt >= CHART_SAMPLE_INTERVAL_MS) {
+                    lastChartSampleAt = now
+                    for (rat in listOf("NR", "LTE")) {
+                        val record = metrics["serving:$rat"] ?: continue
+                        if (lastChartRecords.put(rat, record.id) != record.id) {
+                            val protocol = if (rat == "NR") CellularProtocol.NR else CellularProtocol.LTE
+                            chartFor(rat).recordSignal(protocol, record.data.optDouble("rsrp").takeIf { it.isFinite() }?.toInt())
+                        }
                     }
                 }
             }
@@ -1401,6 +1409,7 @@ class RootDiagViewModel internal constructor(
             val next = when (state) {
                 "authorized" -> RootDiagStatus.Starting
                 "running" -> RootDiagStatus.Running
+                "restarting" -> RootDiagStatus.Starting
                 "start_error", "error" -> RootDiagStatus.Unsupported
                 "denied" -> RootDiagStatus.Denied
                 else -> return
@@ -2358,6 +2367,9 @@ class RootDiagViewModel internal constructor(
         }
 
         private suspend fun receiveLine(text: String) {
+            if (text.startsWith(DiagProcessGuard.LOG_PREFIX)) {
+                run.put("process_guard", text.removePrefix(DiagProcessGuard.LOG_PREFIX).take(1024))
+            }
             if (text.startsWith(DIAG_LOG_PREFIX)) {
                 if (startupLog.size == 5) startupLog.removeFirst()
                 startupLog.addLast(text.removePrefix(DIAG_LOG_PREFIX).take(512))
@@ -2430,7 +2442,8 @@ class RootDiagViewModel internal constructor(
                 .put("status", status.name))
         }
 
-        private fun publishIfDue(now: Long) {            if (now - lastFlush < 400) return
+        private fun publishIfDue(now: Long) {
+            if (now - lastFlush < PUBLISH_INTERVAL_MS) return
             phaseMarker = "publish"
             val publishStarted = SystemClock.elapsedRealtime()
             publish(now)
@@ -2524,6 +2537,7 @@ class RootDiagViewModel internal constructor(
             umask 077
             [ "${'$'}(id -u)" = 0 ] || exit 1
             printf '%s\n' '{"type":"status","state":"authorized"}'
+            ${DiagProcessGuard.shellPrelude()}
             start_error() {
                 printf 'wireless-root-diag: %s\n' "${'$'}2" >&2
                 printf '{"type":"status","state":"start_error","rc":%s}\n' "${'$'}1"
@@ -2549,6 +2563,9 @@ class RootDiagViewModel internal constructor(
         const val STATUS_STALL_MS = 8_000L
         const val MODEM_WAIT_TIMEOUT = 20_000L
         const val QMDL_ACK_TIMEOUT = 8_000L
+        const val PUBLISH_INTERVAL_MS = 500L
+        const val ANCILLARY_PUBLISH_INTERVAL_MS = 1_000L
+        const val CHART_SAMPLE_INTERVAL_MS = 1_000L
         const val BAND_LOCK_DIAG_STOP_TIMEOUT_MS = 20_000L
         const val BAND_LOCK_DIAG_POLL_MS = 50L
         const val PERFORMANCE_BUDGET_MS = 16L
