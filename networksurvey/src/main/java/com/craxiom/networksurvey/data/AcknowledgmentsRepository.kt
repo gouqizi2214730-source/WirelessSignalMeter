@@ -172,17 +172,6 @@ class AcknowledgmentsRepository {
                     category = LibraryCategory.UI_LIBRARIES
                 )
             )
-            add(
-                LibraryAcknowledgment(
-                    name = "Android FlexboxLayout",
-                    author = "Google",
-                    description = "Flexible box layout for Android",
-                    sourceUrl = "https://github.com/google/flexbox-layout",
-                    licenseName = "Apache License 2.0",
-                    licenseUrl = "https://www.apache.org/licenses/LICENSE-2.0",
-                    category = LibraryCategory.UI_LIBRARIES
-                )
-            )
 
             // Utility Libraries
             add(
@@ -213,17 +202,6 @@ class AcknowledgmentsRepository {
                     author = "Apache Software Foundation",
                     description = "Network protocol clients for test task transfers",
                     sourceUrl = "https://github.com/apache/commons-net",
-                    licenseName = "Apache License 2.0",
-                    licenseUrl = "https://www.apache.org/licenses/LICENSE-2.0",
-                    category = LibraryCategory.UTILITY_LIBRARIES
-                )
-            )
-            add(
-                LibraryAcknowledgment(
-                    name = "ZXing",
-                    author = "ZXing Authors",
-                    description = "Barcode and QR code scanning library",
-                    sourceUrl = "https://github.com/zxing/zxing",
                     licenseName = "Apache License 2.0",
                     licenseUrl = "https://www.apache.org/licenses/LICENSE-2.0",
                     category = LibraryCategory.UTILITY_LIBRARIES
