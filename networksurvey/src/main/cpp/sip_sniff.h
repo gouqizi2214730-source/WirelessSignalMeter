@@ -1,0 +1,304 @@
+#ifndef SIP_SNIFF_H
+#define SIP_SNIFF_H
+/*
+ * SIP sniffing helpers for the root collector.
+ *
+ * On Samsung devices the IMS stack runs on the AP: the SIP messages never show
+ * up as DIAG log code 0x156E (confirmed twice on an SM-S9370 QMDL: 611 B193
+ * frames, zero 0x156E), they leave the phone as plain UDP/TCP datagrams on the
+ * IMS PDN. Cellular-Pro reads them with a renamed tcpdump (dcidaemon, libpcap
+ * 1.9.0, cdma_rmnet); we instead parse the packets in the collector process.
+ *
+ * This header holds the pure protocol logic so it can be unit tested on the
+ * host: IPv4/IPv6 header walk, UDP SIP extraction, TCP stream reassembly by
+ * Content-Length. The AF_PACKET socket and thread live in root_diag.c.
+ */
+#include <stdint.h>
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+#ifdef SIP_SNIFF_FREESTANDING
+/* Host test builds are freestanding (no libc): the few string helpers this
+ * header needs are provided here and redirected for the rest of the file. */
+static void *sip_sniff_memcpy(void *d, const void *s, unsigned long n) {
+    unsigned char *dd = (unsigned char *)d; const unsigned char *ss = (const unsigned char *)s;
+    while (n--) *dd++ = *ss++;
+    return d;
+}
+static void *sip_sniff_memset(void *d, int c, unsigned long n) {
+    unsigned char *dd = (unsigned char *)d;
+    while (n--) *dd++ = (unsigned char)c;
+    return d;
+}
+static void *sip_sniff_memmove(void *d, const void *s, unsigned long n) {
+    unsigned char *dd = (unsigned char *)d; const unsigned char *ss = (const unsigned char *)s;
+    if (dd < ss) { while (n--) *dd++ = *ss++; }
+    else { dd += n; ss += n; while (n--) *--dd = *--ss; }
+    return d;
+}
+static int sip_sniff_memcmp(const void *a, const void *b, unsigned long n) {
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    while (n--) { if (*x != *y) return (int)*x - (int)*y; x++; y++; }
+    return 0;
+}
+static unsigned long sip_sniff_strlen(const char *s) { unsigned long n = 0; while (s[n]) n++; return n; }
+static int sip_sniff_strncasecmp(const char *a, const char *b, unsigned long n) {
+    while (n--) {
+        int ca = (unsigned char)*a++, cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return ca - cb;
+        if (!ca) return 0;
+    }
+    return 0;
+}
+#define memcpy sip_sniff_memcpy
+#define memset sip_sniff_memset
+#define memmove sip_sniff_memmove
+#define memcmp sip_sniff_memcmp
+#define strlen sip_sniff_strlen
+#define strncasecmp sip_sniff_strncasecmp
+#else
+#include <string.h>
+#include <strings.h>
+#endif
+
+#define SIP_SNIFF_PORT 5060
+#define SIP_TCP_FLOWS 8
+#define SIP_TCP_BUF 16384
+
+struct sip_sniff_addr {
+    int v6;
+    uint8_t b[16];
+};
+
+struct sip_sniff_pkt {
+    int proto;                     /* 6 = TCP, 17 = UDP */
+    int sport, dport;
+    struct sip_sniff_addr src, dst;
+    const uint8_t *payload;        /* UDP: datagram payload; TCP: segment data */
+    int payload_len;
+    int ul;                        /* 1 = locally generated (PACKET_OUTGOING) */
+};
+
+/* A first line that is either "SIP/2.0 ddd ..." or a request method followed by
+ * a space. Deliberately strict: the caller already filtered on port 5060. */
+static int sip_sniff_is_sip(const char *p, int n) {
+    if (!p || n < 8) return 0;
+    if (n >= 12 && !memcmp(p, "SIP/2.0 ", 8) &&
+        p[8] >= '0' && p[8] <= '9' && p[9] >= '0' && p[9] <= '9' && p[10] >= '0' && p[10] <= '9')
+        return 1;
+    static const char *const methods[] = {
+        "INVITE", "ACK", "BYE", "CANCEL", "REGISTER", "PRACK", "UPDATE", "OPTIONS",
+        "SUBSCRIBE", "NOTIFY", "MESSAGE", "INFO", "REFER", "PUBLISH", NULL
+    };
+    for (int i = 0; methods[i]; i++) {
+        size_t ml = strlen(methods[i]);
+        if ((size_t)n > ml && !memcmp(p, methods[i], ml) && p[ml] == ' ') return 1;
+    }
+    return 0;
+}
+
+/* AF_PACKET SOCK_DGRAM delivers a bare IP packet (no link-layer header). */
+static int sip_sniff_ipv4(const uint8_t *p, int n, struct sip_sniff_pkt *o) {
+    if (!p || n < 20 || (p[0] >> 4) != 4) return 0;
+    int ihl = (p[0] & 15) * 4;
+    if (ihl < 20 || ihl > n) return 0;
+    int total = (p[2] << 8) | p[3];
+    if (total < ihl || total > n) return 0;            /* truncated capture */
+    int frag = ((p[6] & 0x1f) << 8) | p[7];
+    if (frag & 0x1fff) return 0;                       /* not the first fragment */
+    int proto = p[9];
+    if (proto != 6 && proto != 17) return 0;
+    memset(o, 0, sizeof(*o));
+    o->proto = proto;
+    memcpy(o->src.b, p + 12, 4);
+    memcpy(o->dst.b, p + 16, 4);
+    const uint8_t *l4 = p + ihl;
+    int l4n = total - ihl;
+    if (proto == 17) {
+        if (l4n < 8) return 0;
+        o->sport = (l4[0] << 8) | l4[1];
+        o->dport = (l4[2] << 8) | l4[3];
+        int ulen = (l4[4] << 8) | l4[5];
+        if (ulen < 8 || ulen > l4n) ulen = l4n;
+        o->payload = l4 + 8;
+        o->payload_len = ulen - 8;
+    } else {
+        if (l4n < 20) return 0;
+        int off = (l4[12] >> 4) * 4;
+        if (off < 20 || off > l4n) return 0;
+        o->sport = (l4[0] << 8) | l4[1];
+        o->dport = (l4[2] << 8) | l4[3];
+        o->payload = l4 + off;
+        o->payload_len = l4n - off;
+    }
+    return 1;
+}
+
+static int sip_sniff_ipv6(const uint8_t *p, int n, struct sip_sniff_pkt *o) {
+    if (!p || n < 40 || (p[0] >> 4) != 6) return 0;
+    int total = 40 + ((p[4] << 8) | p[5]);
+    if (total > n) total = n;
+    int nh = p[6];
+    const uint8_t *cur = p + 40;
+    int rem = total - 40;
+    /* Walk the common extension headers; fragmented packets are skipped. */
+    for (int hops = 0; hops < 8; hops++) {
+        if (nh == 6 || nh == 17) break;
+        if (nh == 44) return 0;                        /* fragment header */
+        int hlen;
+        if (nh == 0 || nh == 43 || nh == 60) {
+            if (rem < 8) return 0;
+            hlen = (cur[1] + 1) * 8;
+        } else if (nh == 51) {                          /* AH */
+            if (rem < 8) return 0;
+            hlen = (cur[1] + 2) * 4;
+        } else {
+            return 0;
+        }
+        if (hlen < 8 || hlen > rem) return 0;
+        nh = cur[0];
+        cur += hlen;
+        rem -= hlen;
+    }
+    if (nh != 6 && nh != 17) return 0;
+    memset(o, 0, sizeof(*o));
+    o->proto = nh;
+    o->src.v6 = o->dst.v6 = 1;
+    memcpy(o->src.b, p + 8, 16);
+    memcpy(o->dst.b, p + 24, 16);
+    if (nh == 17) {
+        if (rem < 8) return 0;
+        o->sport = (cur[0] << 8) | cur[1];
+        o->dport = (cur[2] << 8) | cur[3];
+        int ulen = (cur[4] << 8) | cur[5];
+        if (ulen < 8 || ulen > rem) ulen = rem;
+        o->payload = cur + 8;
+        o->payload_len = ulen - 8;
+    } else {
+        if (rem < 20) return 0;
+        int off = (cur[12] >> 4) * 4;
+        if (off < 20 || off > rem) return 0;
+        o->sport = (cur[0] << 8) | cur[1];
+        o->dport = (cur[2] << 8) | cur[3];
+        o->payload = cur + off;
+        o->payload_len = rem - off;
+    }
+    return 1;
+}
+
+/* Both endpoints on port 5060 is the norm (UE and P-CSCF); a single side is
+ * enough and also covers operator pickups that use a dynamic source port. */
+static int sip_sniff_port_hit(const struct sip_sniff_pkt *p) {
+    return p->sport == SIP_SNIFF_PORT || p->dport == SIP_SNIFF_PORT;
+}
+
+typedef void (*sip_sniff_cb)(const char *text, int len, int ul, void *ctx);
+
+/* Per-direction reassembly buffer of one TCP connection. */
+struct sip_tcp_flow {
+    int used;
+    struct sip_sniff_addr a[2];
+    int port[2];
+    int len[2];
+    int64_t last[2];
+    uint8_t buf[2][SIP_TCP_BUF];
+};
+
+static int sip_sniff_addr_eq(const struct sip_sniff_addr *x, const struct sip_sniff_addr *y) {
+    if (x->v6 != y->v6) return 0;
+    return !memcmp(x->b, y->b, x->v6 ? 16 : 4);
+}
+
+/* Split complete SIP messages off one direction buffer. A message ends after
+ * the header block plus Content-Length body bytes. Anything that is not a SIP
+ * message at the buffer head drops the whole buffer (the stream is desynced). */
+static void sip_tcp_drain(struct sip_tcp_flow *f, int slot, sip_sniff_cb cb, void *ctx) {
+    for (;;) {
+        int len = f->len[slot];
+        if (len <= 0) return;
+        const uint8_t *b = f->buf[slot];
+        int head_end = -1;
+        for (int i = 0; i + 3 < len; i++) {
+            if (b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n') { head_end = i; break; }
+        }
+        if (head_end < 0) {
+            if (len >= SIP_TCP_BUF - 1) f->len[slot] = 0;   /* header block too long */
+            return;
+        }
+        int cl = 0;
+        for (int i = 0; i + 3 < head_end; i++) {
+            int eol = i;
+            while (eol < head_end && b[eol] != '\n') eol++;
+            int line_len = eol - i;
+            const char *line = (const char *)b + i;
+            int name_len = 0;
+            const char *colon = NULL;
+            for (int k = 0; k < line_len; k++) if (line[k] == ':') { colon = line + k; name_len = k; break; }
+            if (colon) {
+                int is_cl = (name_len == 14 && !strncasecmp(line, "Content-Length", 14)) ||
+                            (name_len == 1 && (line[0] == 'l' || line[0] == 'L'));
+                if (is_cl) {
+                    int v = 0, any = 0;
+                    for (const char *c = colon + 1; c < line + line_len; c++) {
+                        if (*c >= '0' && *c <= '9') { v = v * 10 + (*c - '0'); any = 1; }
+                        else if (any) break;
+                    }
+                    if (any && v >= 0) cl = v;
+                }
+            }
+            i = eol;
+        }
+        int total = head_end + 4 + cl;
+        if (total > SIP_TCP_BUF) { f->len[slot] = 0; return; }
+        if (len < total) return;                            /* wait for the body */
+        if (sip_sniff_is_sip((const char *)b, total > 128 ? 128 : total))
+            cb((const char *)b, total, slot, ctx);
+        else { f->len[slot] = 0; return; }                  /* desynced */
+        int rest = len - total;
+        if (rest > 0) memmove(f->buf[slot], b + total, (size_t)rest);
+        f->len[slot] = rest;
+    }
+}
+
+static void sip_tcp_feed(struct sip_tcp_flow *flows, int nflows, const struct sip_sniff_pkt *p,
+                         sip_sniff_cb cb, void *ctx, int64_t now) {
+    struct sip_tcp_flow *f = NULL;
+    for (int i = 0; i < nflows; i++) {
+        struct sip_tcp_flow *c = &flows[i];
+        if (!c->used) continue;
+        if (sip_sniff_addr_eq(&c->a[0], &p->src) && c->port[0] == p->sport &&
+            sip_sniff_addr_eq(&c->a[1], &p->dst) && c->port[1] == p->dport) { f = c; break; }
+        if (sip_sniff_addr_eq(&c->a[0], &p->dst) && c->port[0] == p->dport &&
+            sip_sniff_addr_eq(&c->a[1], &p->src) && c->port[1] == p->sport) { f = c; break; }
+    }
+    if (!f) {
+        for (int i = 0; i < nflows; i++) if (!flows[i].used) { f = &flows[i]; break; }
+        if (!f) {
+            f = &flows[0];
+            for (int i = 1; i < nflows; i++) {
+                int64_t age = flows[i].last[0] > flows[i].last[1] ? flows[i].last[0] : flows[i].last[1];
+                int64_t worst = f->last[0] > f->last[1] ? f->last[0] : f->last[1];
+                if (age < worst) f = &flows[i];
+            }
+        }
+        memset(f, 0, sizeof(*f));
+        f->used = 1;
+        f->a[0] = p->src; f->port[0] = p->sport;
+        f->a[1] = p->dst; f->port[1] = p->dport;
+    }
+    int slot = p->ul ? 1 : 0;
+    f->last[slot] = now;
+    int space = SIP_TCP_BUF - f->len[slot];
+    int take = p->payload_len < space ? p->payload_len : space;
+    if (take > 0) {
+        memcpy(f->buf[slot] + f->len[slot], p->payload, (size_t)take);
+        f->len[slot] += take;
+    }
+    sip_tcp_drain(f, slot, cb, ctx);
+}
+
+#endif
