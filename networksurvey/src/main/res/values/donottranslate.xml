@@ -36,33 +36,8 @@
     <!-- Coordinate formats -->
 
     <!-- Cellular parameter acronyms -->
-    <string name="arfcn_label">ARFCN</string>
-    <string name="bsic_label">BSIC</string>
-    <string name="rssi_label">RSSI</string>
-    <string name="lac_label">LAC</string>
-    <string name="uarfcn_label">UARFCN</string>
-    <string name="psc_label">PSC</string>
-    <string name="rscp_label">RSCP</string>
-    <string name="rnc_label">RNC ID</string>
-    <string name="mcc_mnc_label">MCC-MNC</string>
-    <string name="tac_label">TAC</string>
-    <string name="cid_label">CID</string>
-    <string name="enb_id_label">eNB ID</string>
-    <string name="earfcn_label">EARFCN</string>
-    <string name="pci_label">PCI</string>
-    <string name="ta_label">TA</string>
-    <string name="cqi_label">CQI</string>
-    <string name="rsrp_label">RSRP</string>
-    <string name="rsrq_label">RSRQ</string>
-    <string name="snr_label">SNR</string>
-    <string name="narfcn_label">NARFCN</string>
-    <string name="ss_rsrp_label">SS-RSRP</string>
-    <string name="ss_rsrq_label">SS-RSRQ</string>
-    <string name="ss_sinr_label">SS-SINR</string>
 
     <!-- Signal unit / format strings -->
-    <string name="dbm_value_label">%1$s dBm</string>
-    <string name="db_value_label">%1$s dB</string>
     <string name="mhz_value_label">%1$s MHz</string>
 
     <!-- Wi-Fi / Bluetooth acronyms -->
