@@ -359,8 +359,6 @@
     <string name="nr_secondary_info_description">NR 辅小区术语信息</string>
     <string name="voice_bearer_wifi_calling">Wi-Fi 通话</string>
     <!-- 定位提示 -->
-    <string name="location_services_disabled_title">位置服务已关闭</string>
-    <string name="location_services_disabled_message">位置服务已关闭。开启后即可在地图上显示您的位置。</string>
     <string name="enable_gps_title">开启定位</string>
     <string name="tool_signaling_title">信令</string>
     <string name="diag_serving">服务小区测量</string>

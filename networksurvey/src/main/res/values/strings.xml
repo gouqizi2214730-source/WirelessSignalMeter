@@ -242,8 +242,6 @@
 
     <string name="no_gps_device">No GPS detected in device!</string>
     <string name="turn_on_gps">Please turn on GPS</string>
-    <string name="location_services_disabled_title">Location Services Disabled</string>
-    <string name="location_services_disabled_message">Location services are disabled. Enable them to show your location on the map.</string>
 
     <!-- Location Status Indicator -->
 

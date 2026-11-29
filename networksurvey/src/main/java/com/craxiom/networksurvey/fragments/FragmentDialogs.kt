@@ -19,22 +19,6 @@ import com.craxiom.networksurvey.ui.common.styledCharSequenceToAnnotatedString
  */
 
 private const val TAG_CELLULAR_INFO = "CellularInfo"
-private const val TAG_LOCATION_SERVICES_DISABLED = "LocationServicesDisabled"
-
-/**
- * Shows an informational dialog explaining that location services are disabled, so the user's
- * location cannot be shown on the map.
- */
-fun showLocationServicesDisabled(fragmentManager: FragmentManager) {
-    ComposeDialogFragment.show(fragmentManager, TAG_LOCATION_SERVICES_DISABLED) { dismiss ->
-        NsMessageDialog(
-            title = stringResource(R.string.location_services_disabled_title),
-            message = stringResource(R.string.location_services_disabled_message),
-            onDismiss = dismiss,
-            icon = Icons.Outlined.Info,
-        )
-    }
-}
 
 /**
  * Shows the cellular terms information dialog. The title and styled body are resolved by the caller
