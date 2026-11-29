@@ -3,9 +3,6 @@ package com.craxiom.networksurvey.ui.main
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -27,7 +24,6 @@ import com.craxiom.networksurvey.R
 import com.craxiom.networksurvey.ui.component.PagerNavigationSpringSpec
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagViewModel
 import com.craxiom.networksurvey.ui.theme.NsTheme
-import com.craxiom.networksurvey.util.BatteryOptimizationHelper
 import top.yukonga.miuix.kmp.basic.Scaffold
 import timber.log.Timber
 
@@ -39,6 +35,7 @@ fun MainCompose(
     deepLinkViewModel: DeepLinkViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val activity = context as? android.app.Activity
 
     val viewModel = viewModel<SharedViewModel>()
     val app = LocalContext.current.applicationContext as Application
@@ -50,28 +47,6 @@ fun MainCompose(
         LifecycleStartEffect(rootDiag) {
             rootDiag.enterForeground()
             onStopOrDispose { rootDiag.leaveForeground() }
-        }
-    }
-    // Ensure we use activity context for proper intent launching
-    val activity = context as? android.app.Activity
-    val batteryOptimizationHelper = remember {
-        BatteryOptimizationHelper(activity ?: context)
-    }
-    var showBatteryDialog by remember { mutableStateOf(false) }
-
-    // Observe dialog events using modern Compose StateFlow pattern
-    val dialogEvent by viewModel.dialogEvent.collectAsStateWithLifecycle()
-    LaunchedEffect(dialogEvent) {
-        dialogEvent?.let { event ->
-            when (event) {
-                is DialogEvent.BatteryOptimization -> {
-                    if (batteryOptimizationHelper.shouldPromptForBatteryOptimization()) {
-                        showBatteryDialog = true
-                    }
-                }
-            }
-            // Clear the event after handling
-            viewModel.clearDialogEvent()
         }
     }
 
@@ -93,20 +68,6 @@ fun MainCompose(
         val startupActions = activity as? StartupDialogActions
         if (startupActions != null) {
             StartupDialogs(actions = startupActions, viewModel = viewModel)
-        }
-
-        // Show battery dialog when triggered, but never on top of a startup permission dialog so the
-        // user resolves permissions first.
-        val startupDialog by viewModel.startupDialog.collectAsStateWithLifecycle()
-        if (showBatteryDialog && startupDialog == null) {
-            BatteryOptimizationDialog(
-                onDismiss = { showBatteryDialog = false },
-                onGoToSettings = {
-                    showBatteryDialog = false
-                    batteryOptimizationHelper.openBatteryOptimizationSettings()
-                },
-                batteryOptimizationHelper = batteryOptimizationHelper
-            )
         }
 
         // 上传日志对话框已随日志功能一并移除（原抽屉「报告问题/上传日志」入口同步删除）

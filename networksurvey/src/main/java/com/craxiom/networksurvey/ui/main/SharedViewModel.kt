@@ -10,13 +10,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 
 /**
- * Sealed class representing dialog events.
- */
-sealed class DialogEvent {
-    data object BatteryOptimization : DialogEvent()
-}
-
-/**
  * The startup permission/location dialogs that the [NetworkSurveyActivity][com.craxiom.networksurvey.NetworkSurveyActivity]
  * drives. Only one is shown at a time; the activity owns the permission decision logic and sets the
  * current dialog here so it can be rendered by the shared Compose dialog components.
@@ -30,10 +23,6 @@ sealed class StartupDialog {
 @HiltViewModel
 class SharedViewModel @Inject constructor(application: Application) :
     AndroidViewModel(application) {
-
-    // Dialog events using StateFlow
-    private val _dialogEvent = MutableStateFlow<DialogEvent?>(null)
-    val dialogEvent: StateFlow<DialogEvent?> = _dialogEvent.asStateFlow()
 
     // The currently visible startup permission/location dialog (driven by the activity)
     private val _startupDialog = MutableStateFlow<StartupDialog?>(null)
@@ -52,17 +41,6 @@ class SharedViewModel @Inject constructor(application: Application) :
 
     fun updateLatestServingCellInfo(servingCellInfo: ServingCellInfo) {
         _latestServingCellInfo = servingCellInfo
-    }
-
-    fun triggerBatteryOptimizationDialog() {
-        _dialogEvent.value = DialogEvent.BatteryOptimization
-    }
-
-    /**
-     * Clear the current dialog event after it has been handled.
-     */
-    fun clearDialogEvent() {
-        _dialogEvent.value = null
     }
 
     /**

@@ -439,13 +439,6 @@
     <!-- Survey Monitor Screen -->
 
     <!-- Battery Optimization -->
-    <string name="battery_optimization_title">Important: Disable Battery Optimization</string>
-    <string name="battery_optimization_message">Android\'s battery optimization can stop WirelessSignalMeter during data collection, especially while the screen is off.</string>
-    <string name="battery_optimization_recommendation">To keep collection running in the background, allow WirelessSignalMeter to run without battery restrictions.</string>
-    <string name="battery_optimization_device_specific">Device-Specific Instructions:</string>
-    <string name="battery_optimization_dont_show_again">Don\'t show this again</string>
-    <string name="battery_optimization_go_to_settings">Go to Settings</string>
-    <string name="battery_optimization_later">Later</string>
 
     <!-- Streaming Queue Management -->
     <string name="streaming_queue_limit_title">Streaming Queue Limit</string>

@@ -318,13 +318,6 @@
     <string name="cancel">取消</string>
     <!-- 探测监视器界面 -->
     <!-- 电池优化 -->
-<string name="battery_optimization_title">重要提示：禁用电池优化</string>
-    <string name="battery_optimization_message">Android 的电池优化可能在采集时停止无线无忧，尤其是在屏幕关闭时。</string>
-    <string name="battery_optimization_recommendation">如需持续后台采集，请允许无线无忧不受电池限制地运行。</string>
-    <string name="battery_optimization_device_specific">设备特定说明：</string>
-    <string name="battery_optimization_dont_show_again">不再显示此消息</string>
-    <string name="battery_optimization_go_to_settings">前往设置</string>
-    <string name="battery_optimization_later">稍后</string>
     <!-- 流队列管理 -->
 <string name="streaming_queue_limit_title">流队列限制</string>
     <string name="streaming_queue_limit_mdm_description">在暂停扫描前最大的待处理消息数。设置为 0 以禁用（无限制队列）。有效范围：0-100000。用于在网络连接较差时防止内存不足崩溃。</string>
