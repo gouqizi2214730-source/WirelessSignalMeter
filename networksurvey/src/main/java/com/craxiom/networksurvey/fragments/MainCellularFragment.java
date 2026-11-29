@@ -256,12 +256,4 @@ public class MainCellularFragment extends AServiceDataFragment
     {
         super.onSurveyServiceDisconnecting(service);
     }
-
-    /**
-     * Called by child fragments when neighbor data is updated.
-     */
-    public void onNeighborDataUpdated()
-    {
-        // Compose 自身接管列表滚动，此处无需原老版嵌套滚动补偿
-    }
 }

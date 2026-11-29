@@ -89,21 +89,6 @@ public class NsUtils
     }
 
     /**
-     * Copies the provided location string to the clipboard.
-     *
-     * @param location the location string to copy to the clipboard.
-     */
-    public static void copyToClipboard(String location)
-    {
-        ClipboardManager clipboard = (ClipboardManager) Application.get().getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null)
-        {
-            ClipData clip = ClipData.newPlainText(Application.get().getString(R.string.pref_file_location_output_title), location);
-            clipboard.setPrimaryClip(clip);
-        }
-    }
-
-    /**
      * Returns a string to be shared as plain text (e.g., via clipboard).
      *
      * @param location        The Location to convert to a String so it can be shared.
@@ -207,11 +192,6 @@ public class NsUtils
     public static String getDeviceModel()
     {
         return Build.MANUFACTURER + " " + Build.MODEL;
-    }
-
-    public static boolean hasPermission(Context context, String permission)
-    {
-        return (ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED);
     }
 
     /**

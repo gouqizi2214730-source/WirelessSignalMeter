@@ -134,7 +134,6 @@ public class NetworkSurveyConstants
     public static final String PROPERTY_LOG_FILE_TYPE = "log_file_type";
     public static final String PROPERTY_LOCATION_PROVIDER = "location_provider";
     public static final String PROPERTY_ALLOW_INTENT_CONTROL = "allow_intent_control";
-    public static final String PROPERTY_IGNORE_WIFI_SCAN_THROTTLING_WARNING = "ignore_wifi_scan_throttling_warning";
 
     // Watchlist: alert the user when a saved Wi-Fi network (by SSID and/or BSSID) is seen, and keep
     // a browsable history of past sightings. UI/notification feature only; never written to CSV,
@@ -145,8 +144,6 @@ public class NetworkSurveyConstants
     public static final String PROPERTY_WATCHLIST_HISTORY_RETENTION_DAYS = "watchlist_history_retention_days";
     // Intent extra used to deep-link from a watchlist notification to the history screen.
     public static final String EXTRA_NAVIGATE_TO_WATCHLIST_HISTORY = "navigate_to_watchlist_history";
-
-    public static final String PROPERTY_MAP_DISPLAY_SERVING_CELL_COVERAGE = "map_display_serving_cell_coverage_area";
 
     public static final String PROPERTY_KEY_DENIED_BACKGROUND_LOCATION_PERMISSION = "denied_background_location_permission";
 

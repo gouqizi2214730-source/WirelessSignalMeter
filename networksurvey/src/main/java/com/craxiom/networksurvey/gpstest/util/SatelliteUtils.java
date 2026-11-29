@@ -125,21 +125,6 @@ public class SatelliteUtils
     }
 
     /**
-     * Returns the result of the GnssMeasurement.ADR_STATE_VALID bitmask being applied to the
-     * AccumulatedDeltaRangeState from a GnssMeasurement - true if the ADR state is valid,
-     * false if it is not
-     *
-     * @param accumulatedDeltaRangeState accumulatedDeltaRangeState from GnssMeasurement
-     * @return the result of the GnssMeasurement.ADR_STATE_VALID bitmask being applied to the
-     * * AccumulatedDeltaRangeState of the given GnssMeasurement - true if the ADR state is valid,
-     * * false if it is not
-     */
-    public static boolean isAccumulatedDeltaRangeStateValid(int accumulatedDeltaRangeState)
-    {
-        return (GnssMeasurement.ADR_STATE_VALID & accumulatedDeltaRangeState) == GnssMeasurement.ADR_STATE_VALID;
-    }
-
-    /**
      * Creates a unique key to identify this satellite using a combination of both the svid and
      * constellation type
      *

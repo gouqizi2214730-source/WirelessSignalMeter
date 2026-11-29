@@ -152,32 +152,6 @@ public class GpsTestUtil
     }
 
     /**
-     * Returns the SBAS constellation type for a GnssStatus.CONSTELLATION_SBAS satellite given the GnssStatus
-     * svid.  For Android 7.0 and higher.
-     *
-     * @param svid identification number provided by the GnssStatus.getSvid() method
-     * @return SbasType for the given GnssStatus svid for GnssStatus.CONSTELLATION_SBAS satellites
-     */
-    @RequiresApi(api = Build.VERSION_CODES.N)
-    public static SbasType getSbasConstellationType(int svid)
-    {
-        if (svid == 120 || svid == 123 || svid == 126 || svid == 136)
-        {
-            return SbasType.EGNOS;
-        } else if (svid == 131 || svid == 133 || svid == 135 || svid == 138)
-        {
-            return SbasType.WAAS;
-        } else if (svid == 127 || svid == 128 || svid == 139)
-        {
-            return SbasType.GAGAN;
-        } else if (svid == 129 || svid == 137)
-        {
-            return SbasType.MSAS;
-        }
-        return SbasType.UNKNOWN;
-    }
-
-    /**
      * Returns the satellite name for a satellite given the constellation type and svid.  For
      * Android 7.0 and higher.
      *

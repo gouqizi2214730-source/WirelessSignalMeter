@@ -581,28 +581,6 @@ public class PreferenceUtils
     }
 
     /**
-     * Saves a set of GnssTypes that should have their satellites displayed to preferences. (All are shown if empty or null)
-     * Values are persisted as string of comma-separated values, with each of the enum values .toString() called
-     *
-     * @param filter a set of GnssTypes that should have their satellites displayed. (All are shown if empty or null)
-     */
-    public static void saveGnssFilter(Context context, Set<GnssType> filter, SharedPreferences prefs)
-    {
-        Resources r = context.getResources();
-        StringBuilder filterString = new StringBuilder();
-        for (GnssType gnssType : filter)
-        {
-            filterString.append(gnssType.toString()).append(",");
-        }
-        // Remove the last comma (if there was at least one entry)
-        if (!filter.isEmpty())
-        {
-            filterString.deleteCharAt(filterString.length() - 1);
-        }
-        saveString(prefs, r.getString(R.string.pref_key_default_sat_filter), filterString.toString());
-    }
-
-    /**
      * Removes the specified preference by deleting it
      */
     public static void remove(String key)
