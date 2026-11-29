@@ -2,18 +2,11 @@
 <resources>
     <dimen name="x_small_margin">4dp</dimen>
     <dimen name="small_margin">8dp</dimen>
-    <dimen name="medium_margin">16dp</dimen>
 
-    <dimen name="action_button_margin">10dp</dimen>
 
-    <dimen name="divider_margin">8dp</dimen>
 
-    <dimen name="calculator_margin">10dp</dimen>
-    <dimen name="fragment_padding_top">4dp</dimen>
 
-    <dimen name="medium_text_size">18sp</dimen>
 
-    <dimen name="space_between_bars">12dp</dimen>
 
     <!-- Sky view -->
 
@@ -25,5 +18,4 @@
     values-350dp, values-w350dp-v26) don't cover a specific device.  In that case, if we don't
     include the below defaults it would cause a crash.  To edit these values on the vast majority
     of devices, see the other values-* folders. -->
-    <dimen name="status_text_size">13sp</dimen>
 </resources>

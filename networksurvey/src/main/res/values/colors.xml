@@ -1,19 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- 浅色主题色板(Light)；深色见 values-night/colors.xml -->
-    <color name="colorPrimary">#4CAF50</color>
     <color name="colorAccent">#03A9F4</color>
-    <color name="colorBackground">#F5FAFD</color>
     <color name="colorCardDark">#FFFFFF</color>
     <color name="colorCardDarkTitle">#6603A9F4</color>
-    <color name="colorAccentFaded">#6603A9F4</color>
     <color name="activeTabColor">#171C1F</color>
-    <color name="inactiveTabColor">#606060</color>
-    <color name="fadedGrayColor">#60A2A2A2</color>
-    <color name="signalBarBackground">#00FFFFFF</color>
-    <color name="connectionStatusDisconnected">#A21919</color>
-    <color name="connectionStatusConnecting">#FF6D00</color>
-    <color name="connectionStatusConnected">#00912F</color>
     <color name="normalText">#171C1F</color>
     <color name="fadedText">#6E6E6E</color>
     <color name="rssi_green">#388E3C</color>
@@ -25,16 +16,6 @@
     <color name="serving_cell_dark">#4DA6FF</color>
     <color name="general_tower_light">#606060</color>
     <color name="serving_cell_light">#005CBF</color>
-    <color name="serving_cell_line">#80CFFF</color>
-    <color name="battery_warning_background">#FFF8E1</color>
-    <color name="battery_paused_background">#FFEBEE</color>
-    <color name="battery_warning_text">#E65100</color>
-    <color name="battery_paused_text">#C62828</color>
-    <color name="battery_icon_warning">#FF6F00</color>
-    <color name="battery_icon_paused">#D32F2F</color>
-    <color name="queue_paused_background">#FFF3E0</color>
-    <color name="queue_paused_text">#E65100</color>
-    <color name="queue_paused_icon">#FF6D00</color>
     <color name="md_theme_primary">#0F6681</color>
     <color name="md_theme_onPrimary">#FFFFFF</color>
     <color name="md_theme_primaryContainer">#BCE9FF</color>
@@ -110,5 +91,4 @@
     <color name="seed_orange_container_dark">#667A3900</color>
 
     <color name="seed_on_container">#FFFFFF</color>
-    <color name="seed_on_container_dark">#FFFFFF</color>
 </resources>
