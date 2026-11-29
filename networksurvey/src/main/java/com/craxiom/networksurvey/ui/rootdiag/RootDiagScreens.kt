@@ -1143,7 +1143,7 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
     val rawStream = remember(record) { record.rawStream() }
     var confirmRawCopy by remember { mutableStateOf(false) }
     val copyRaw = {
-        rawStream?.let { copyTextToClipboard(context, record.title(), it, copied) }
+        rawStream?.let { copyTextToClipboard(context, record.title(), it, copied, sensitive = true) }
         Unit
     }
     AppDialog(

@@ -8,7 +8,7 @@
  */
 #include <stdint.h>
 
-#define SIGNAL_HEX_MAX_BYTES 65536
+#define SIGNAL_HEX_MAX_BYTES 16384
 
 /* Returns the number of hex characters written, excluding the terminator. */
 static int signal_hex_encode(char *out, int cap, const uint8_t *data, int len, int *truncated) {

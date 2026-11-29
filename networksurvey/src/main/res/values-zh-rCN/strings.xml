@@ -1161,7 +1161,7 @@
     <string name="diag_no_decoded_fields">暂无更多已解析字段</string>
     <string name="diag_copy">复制</string>
     <string name="diag_copy_raw">复制码流</string>
-    <string name="diag_copy_raw_truncated">复制码流（前 64 KB）</string>
+    <string name="diag_copy_raw_truncated">复制码流（前 16 KB）</string>
     <string name="diag_copy_raw_private_warning">原始码流无法屏蔽，可能包含 IMSI、TMSI、电话号码等身份信息。仍要复制吗？</string>
     <string name="diag_close">关闭</string>
     <string name="diag_waiting_data">等待数据</string>
