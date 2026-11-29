@@ -393,7 +393,6 @@
     <string name="pref_file_location_output_title">Location</string>
 
     <string name="acknowledgments_title">Open Source Acknowledgments</string>
-    <string name="acknowledgments_summary">Upstream projects and dependency licenses</string>
     <string name="acknowledgments_license_title">Open source and licenses</string>
     <string name="acknowledgments_upstream_notice">WirelessSignalMeter is derived from christianrowlands/android-network-survey under Apache License 2.0. Upstream projects, implementation references, and major dependencies are credited below.</string>
     <string name="acknowledgments_special_title">Upstream and related projects</string>
@@ -449,7 +448,6 @@
     <string name="battery_optimization_dont_show_again">Don\'t show this again</string>
     <string name="battery_optimization_go_to_settings">Go to Settings</string>
     <string name="battery_optimization_later">Later</string>
-    <string name="battery_optimization_settings_title">Battery Optimization</string>
 
     <!-- Streaming Queue Management -->
     <string name="streaming_queue_limit_title">Streaming Queue Limit</string>
@@ -468,21 +466,13 @@
     <string name="battery_paused_notification_text">Surveys paused - Battery low (%1$d%%)</string>
 
     <!-- Display Settings -->
-    <string name="display_settings_category">Display Settings</string>
-    <string name="measurement_units_title">Measurement Units</string>
 
     <!-- SSID Exclusion List -->
-    <string name="ssid_exclusion_list_title">SSID Exclusion List</string>
-    <string name="ssid_exclusion_list_description">Choose SSIDs to leave out of saved and uploaded survey data. Excluded networks still appear in the Wi-Fi list</string>
 
     <!-- Provider Color Overrides -->
     <string name="navigate_back">Navigate back</string>
 
     <!-- OUI manufacturer lookup -->
-    <string name="network_lookups_category">Network lookups</string>
-    <string name="settings_oui_title">Manufacturer lookup</string>
-    <string name="settings_oui_summary">Identifies device makers from MAC address prefixes. Sends observed 24-bit OUI prefixes to the backend NS service. No scan data is stored.</string>
-    <string name="settings_oui_mdm_description">When enabled, the app sends observed 24-bit OUI prefixes to the backend NS service to display manufacturer info in Wi-Fi and Bluetooth details screens.</string>
 
 
 

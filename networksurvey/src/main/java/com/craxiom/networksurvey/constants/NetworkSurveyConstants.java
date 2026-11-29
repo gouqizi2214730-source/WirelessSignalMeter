@@ -138,11 +138,6 @@ public class NetworkSurveyConstants
     public static final String PROPERTY_ALLOW_INTENT_CONTROL = "allow_intent_control";
     public static final String PROPERTY_IGNORE_WIFI_SCAN_THROTTLING_WARNING = "ignore_wifi_scan_throttling_warning";
 
-    // OUI lookup: server-backed manufacturer resolution for WiFi/BT details screens.
-    // UI-only; never written to CSV, protobuf, MQTT, or gRPC outputs.
-    public static final String PROPERTY_OUI_LOOKUP_ENABLED = "oui_lookup_enabled";
-    public static final boolean DEFAULT_OUI_LOOKUP_ENABLED = true;
-
     // Watchlist: alert the user when a saved Wi-Fi network (by SSID and/or BSSID) is seen, and keep
     // a browsable history of past sightings. UI/notification feature only; never written to CSV,
     // protobuf, MQTT, or gRPC survey outputs.
@@ -154,8 +149,6 @@ public class NetworkSurveyConstants
     // Intent extra used to deep-link from a watchlist notification to the history screen.
     public static final String EXTRA_NAVIGATE_TO_WATCHLIST_HISTORY = "navigate_to_watchlist_history";
 
-    // A read only value in the preferences that shows the App Version
-    public static final String PROPERTY_APP_VERSION = "app_version";
     // A read only value in the preferences that shows the Device ID, which is called the Device Serial Number in NS Messaging API
     public static final String PREFERENCE_DEVICE_SERIAL_NUMBER = "preference_device_serial_number";
     // A read only value in the preferences that shows the App Instance ID if applicable
@@ -206,12 +199,6 @@ public class NetworkSurveyConstants
      * (no backpressure, scanning never pauses due to queue fullness).
      */
     public static final int STREAMING_QUEUE_LIMIT_DISABLED = 0;
-
-    // Display Settings preferences
-    public static final String PROPERTY_MEASUREMENT_UNITS = "measurement_units";
-    public static final String MEASUREMENT_UNITS_METRIC = "metric";
-    public static final String MEASUREMENT_UNITS_IMPERIAL = "imperial";
-    public static final String DEFAULT_MEASUREMENT_UNITS = MEASUREMENT_UNITS_METRIC;
 
     // Permission request IDs
     public static final int ACCESS_REQUIRED_PERMISSION_REQUEST_ID = 20;

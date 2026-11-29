@@ -293,7 +293,6 @@
     <string name="allow_intent_control_summary_off">已关闭外部录制控制</string>
     <string name="pref_file_location_output_title">位置</string>
     <string name="acknowledgments_title">开源致谢</string>
-    <string name="acknowledgments_summary">上游项目与依赖许可</string>
     <string name="acknowledgments_license_title">开源与许可</string>
     <string name="acknowledgments_upstream_notice">无线无忧（WirelessSignalMeter）基于 christianrowlands/android-network-survey，遵循 Apache License 2.0。以下列出上游项目、相关实现参考与主要依赖的许可。</string>
     <string name="acknowledgments_special_title">上游与相关项目</string>
@@ -326,7 +325,6 @@
     <string name="battery_optimization_dont_show_again">不再显示此消息</string>
     <string name="battery_optimization_go_to_settings">前往设置</string>
     <string name="battery_optimization_later">稍后</string>
-    <string name="battery_optimization_settings_title">电池优化</string>
     <!-- 流队列管理 -->
 <string name="streaming_queue_limit_title">流队列限制</string>
     <string name="streaming_queue_limit_mdm_description">在暂停扫描前最大的待处理消息数。设置为 0 以禁用（无限制队列）。有效范围：0-100000。用于在网络连接较差时防止内存不足崩溃。</string>
@@ -341,18 +339,10 @@
     <string name="battery_threshold_summary">当电池电量 ≤ %1$d%% 时暂停</string>
     <string name="battery_paused_notification_text">探测已暂停 - 电池电量低（%1$d%%）</string>
     <!-- 显示设置 -->
-<string name="display_settings_category">显示设置</string>
-    <string name="measurement_units_title">测量单位</string>
     <!-- SSID 排除列表 -->
-<string name="ssid_exclusion_list_title">SSID 排除列表</string>
-    <string name="ssid_exclusion_list_description">管理要从探测数据中排除的 SSID</string>
     <!-- 提供商颜色覆盖 -->
     <string name="navigate_back">返回</string>
     <!-- OUI 制造商查询 -->
-<string name="network_lookups_category">网络查询</string>
-    <string name="settings_oui_title">制造商查询</string>
-    <string name="settings_oui_summary">从 MAC 地址前缀识别设备制造商。将观察到的 24 位 OUI 前缀发送到后端 NS 服务。不存储任何扫描数据。</string>
-    <string name="settings_oui_mdm_description">启用后，应用将观察到的 24 位 OUI 前缀发送到后端 NS 服务，以便在 Wi-Fi 和蓝牙详情界面显示制造商信息。</string>
     <!-- PLMN 查询界面 -->
     <!-- PLMN 详情界面 -->
     <!-- PLMN 信息底部抽屉 -->
