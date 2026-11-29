@@ -111,4 +111,5 @@ The old plain-HTTP service (`http://47.108.209.162:9000` and
 speed-test node list and diagnostic log upload were removed, and the cleartext
 exceptions for `47.108.209.162`, `101.132.159.118`, `rsrp.top` and `rsrp.cn`
 were dropped from `network_security_config.xml`. `rsrp.cn` is still contacted
-over HTTPS only (update metadata and OUI lookup).
+over HTTPS only, for update metadata. The OUI lookup client was removed together with the
+Wi-Fi/Bluetooth details screens that used it.
