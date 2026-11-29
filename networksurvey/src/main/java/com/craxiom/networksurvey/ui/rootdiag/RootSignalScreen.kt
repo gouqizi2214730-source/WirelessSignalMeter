@@ -1338,11 +1338,16 @@ internal fun NeighborMeasurementsCard(
             Column {
                 NeighborColumns(rat, showBeam)
                 SignalTableDivider()
-                Column(
-                    Modifier.fillMaxWidth().height(tableHeight)
-                        .verticalScroll(rememberScrollState(), enabled = ordered.size > visibleRows),
+                /* Only a few rows fit in the fixed-height window, but the 0xB97F
+                 * decode can report dozens of cells; composing them all (each
+                 * with auto-sized text) made every 400 ms publish re-layout the
+                 * whole table. A bounded lazy list composes just the visible rows. */
+                LazyColumn(
+                    Modifier.fillMaxWidth().height(tableHeight),
+                    userScrollEnabled = ordered.size > visibleRows,
                 ) {
-                    ordered.forEachIndexed { index, neighbor ->
+                    items(ordered.size, key = { index -> ordered[index].matchKey }) { index ->
+                        val neighbor = ordered[index]
                         Box(Modifier.fillMaxWidth().height(heightOf(neighbor))) {
                             NeighborMeasurement(neighbor, matchFor(neighbor), palettes, showBeam)
                             if (index + 1 < ordered.size) {
