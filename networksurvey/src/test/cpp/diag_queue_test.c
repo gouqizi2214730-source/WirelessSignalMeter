@@ -99,10 +99,10 @@ static int run_queue_tests(void) {
     CHECK(diag_recovery_due(DIAG_RECOVERY_FIRST_MS + DIAG_RECOVERY_RETRY_MS, 1));
     CHECK(!diag_recovery_due(100000, DIAG_RECOVERY_MAX_ATTEMPTS));
 
-    /* DIAG event framing: shortened time/literal payload, then full time/extended length. */
+    /* DIAG event framing: u16 item length, shortened time/literal payload, then full time/extended length. */
     uint8_t events[] = {
-        0x47, 0xA6, 0x34, 0x12, 0x7E,
-        0x75, 0x6C, 1, 2, 3, 4, 5, 6, 7, 8, 4, 0xAA, 0xBB, 0xCC, 0xDD,
+        0x05, 0x00, 0x47, 0xA6, 0x34, 0x12, 0x7E,
+        0x0F, 0x00, 0x75, 0x6C, 1, 2, 3, 4, 5, 6, 7, 8, 4, 0xAA, 0xBB, 0xCC, 0xDD,
     };
     int event_pos = 0;
     struct diag_event_view event;
@@ -122,6 +122,12 @@ static int run_queue_tests(void) {
     CHECK(event_pos == (int)sizeof events && first_event.id != event.id);
     event_pos = (int)sizeof events - 1;
     CHECK(diag_event_next(events, sizeof events, &event_pos, &event) == -1);
+    uint8_t actual_event[] = {0x0B, 0x00, 0xA1, 0x21, 0x54, 0x24, 0xE8, 0x11,
+                              0xF0, 0xA9, 0x13, 0x01, 0x05};
+    event_pos = 0;
+    CHECK(diag_event_next(actual_event, sizeof actual_event, &event_pos, &event) == 1);
+    CHECK(event.id == 417 && event.time_bytes == 8 && event.payload_len == 1);
+    CHECK(event.payload[0] == 5 && event_pos == (int)sizeof actual_event);
 
     /* split-queue behaviour: a counter flood on the low priority queue must
        never evict a high-priority record, and the high queue drains first. */

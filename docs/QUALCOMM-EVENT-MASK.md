@@ -56,11 +56,14 @@ JSON 会记录实际接受数量以及是否为部分启用。
 一个 callback 可以包含多个连续的 event report item：
 
 ```text
+u16 item_length
 u16 header
 time[2 or 8]
 payload_length_byte (only when length code == 3)
 payload[payload_length]
 ```
+
+`item_length` 表示其后的 event item 字节数，不包括自身的 2 字节。
 
 `header` 字段：
 
@@ -72,6 +75,9 @@ payload[payload_length]
 
 整个 callback buffer 必须完整解析到末尾。任何截断、长度越界或残留字节都
 只记录一次 `unknown_layout` 诊断，不按猜测继续解码 payload。
+
+2026-11-29 SM8750 日志中的 `0b 00 a1 21 54 24 e8 11 f0 a9 13 01 05`
+已验证为：长度 11、事件 ID 417、8 字节时间、1 字节 payload。
 
 ## 输出与隐私
 

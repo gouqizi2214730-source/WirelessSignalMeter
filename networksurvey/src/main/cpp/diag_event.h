@@ -23,14 +23,14 @@ static inline uint64_t diag_event_rd64(const uint8_t *p) {
     return value;
 }
 
-/* One event report item:
+/* Event report item:
    bits 0-11 = event id, bits 13-14 = payload length (3 means one length byte),
    bit 15 selects a 2-byte shortened time instead of the 8-byte time. */
-static inline int diag_event_next(
-    const uint8_t *buffer, int len, int *position, struct diag_event_view *out
+static inline int diag_event_parse_item(
+    const uint8_t *buffer, int len, struct diag_event_view *out
 ) {
-    if (!buffer || !position || !out || len < 0 || *position < 0 || *position >= len) return 0;
-    int pos = *position;
+    if (!buffer || !out || len < 4) return -1;
+    int pos = 0;
     if (len - pos < 2) return -1;
     uint16_t word = diag_event_rd16(buffer + pos);
     out->id = word & 0x0fff;
@@ -45,7 +45,21 @@ static inline int diag_event_next(
         : out->length_code;
     if (out->payload_len == UINT32_MAX || out->payload_len > (unsigned)(len - pos)) return -1;
     out->payload = buffer + pos;
-    *position = pos + (int)out->payload_len;
+    if (pos + (int)out->payload_len != len) return -1;
+    return 1;
+}
+
+/* DCI event callbacks use a u16 byte-count prefix followed by one standard item. */
+static inline int diag_event_next(
+    const uint8_t *buffer, int len, int *position, struct diag_event_view *out
+) {
+    if (!buffer || !position || !out || len < 0 || *position < 0 || *position >= len) return 0;
+    int pos = *position;
+    if (len - pos < 4) return -1;
+    int item_len = diag_event_rd16(buffer + pos);
+    if (item_len < 4 || item_len > len - pos - 2) return -1;
+    if (diag_event_parse_item(buffer + pos + 2, item_len, out) != 1) return -1;
+    *position = pos + 2 + item_len;
     return 1;
 }
 
