@@ -1465,6 +1465,7 @@ class RootDiagViewModel internal constructor(
                         .put("collector_run", value.opt("collector_run"))
                         .put("timeline_event", true)
                         .put("t", value.optLong("t"))
+                    recordDiagnostic(json)
                     queueSignaling(pending, DiagRecord(nextId++, now, json))
                     if (task != null) {
                         val linked = "family=${event.family} · phase=${event.phase} · evidence=${event.evidence}" +
@@ -1688,6 +1689,7 @@ class RootDiagViewModel internal constructor(
                                 .put("collector_run", value.opt("collector_run"))
                                 .put("timeline_event", true)
                                 .put("t", value.optLong("t"))
+                            recordDiagnostic(json)
                             queueSignaling(pending, DiagRecord(nextId++, now, json))
                             if (task != null) {
                                 val linked = "family=${event.family} · phase=${event.phase} · evidence=${event.evidence}" +

@@ -51,12 +51,20 @@ static inline int diag_event_next(
 
 static inline const char *diag_event_name(unsigned id) {
     switch (id) {
+    case 417: return "CM_OPERATIONAL_MODE";
+    case 418: return "CM_SYSTEM_MODE";
+    case 557: return "CM_PLMN_FOUND";
+    case 558: return "CM_SERVICE_CONFIRMED";
     case 1607: return "LTE_RRC_OUT_OF_SERVICE";
     case 1608: return "LTE_RRC_RADIO_LINK_FAILURE";
     case 1612: return "LTE_RRC_CELL_RESEL_FAILURE";
     case 1613: return "LTE_RRC_HO_FAILURE";
     case 1807: return "LTE_RRC_IRAT_REDIR_FROM_EUTRAN_START";
     case 1808: return "LTE_RRC_IRAT_REDIR_FROM_EUTRAN_END";
+    case 1721: return "CM_DS_OPERATIONAL_MODE";
+    case 1741: return "CM_DS_PLMN_FOUND";
+    case 1742: return "CM_DS_SERVICE_CONFIRMED";
+    case 1820: return "CM_DS_SYSTEM_MODE";
     case 2201: return "LTE_RRC_CELL_RESEL_STARTED";
     case 3189: return "NR5G_RRC_HO_FAILURE_V2";
     case 3243: return "NR5G_RRC_SCG_FAILURE";
@@ -72,6 +80,8 @@ static inline const char *diag_event_name(unsigned id) {
 }
 
 static inline const char *diag_event_rat(unsigned id) {
+    if (id == 417 || id == 418 || id == 557 || id == 558 ||
+        id == 1721 || id == 1741 || id == 1742 || id == 1820) return "RADIO";
     if ((id >= 1607 && id <= 1613) || id == 1807 || id == 1808 || id == 2201) return "LTE";
     if (id >= 3189 && id <= 3281) return "NR";
     return "";

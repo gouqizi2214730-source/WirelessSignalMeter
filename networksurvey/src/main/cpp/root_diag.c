@@ -6156,7 +6156,9 @@ static fn_reg_stream p_stream; static fn_reg_stream_proc p_stream_proc; static f
 static fn_event_cfg p_eventcfg; static fn_support p_support;
 static int g_client = -1, g_inited, g_enabled_count, g_neighbor_probes_enabled;
 static const int k_event_codes[] = {
+    417, 418, 557, 558,
     1607, 1608, 1612, 1613, 1807, 1808, 2201,
+    1721, 1741, 1742, 1820,
     3189, 3243, 3270, 3271, 3272, 3274, 3275, 3279, 3281,
 };
 #define N_EVENT_CODES ((int)(sizeof(k_event_codes) / sizeof(k_event_codes[0])))
@@ -6297,6 +6299,7 @@ static void dci_enable_live_details(void) {
 static void dci_resubscribe_base(int attempt) {
     struct dci_mask_result result = {0};
     int accepted = dci_enable_logs(g_codes, N_LIVE_BASE, &result);
+    dci_enable_events();
     int64_t now = mono_ms();
     int64_t silent_ms = atomic_load_explicit(&g_diag_recovery_silent_ms, memory_order_relaxed);
     unsigned long callbacks = atomic_load_explicit(&g_diag_recovery_callbacks, memory_order_relaxed);
@@ -6307,9 +6310,11 @@ static void dci_resubscribe_base(int attempt) {
     struct jb j;
     jb_init(&j, "diag_recovery");
     jb_add(&j, ",\"reason\":\"no_diag_output\",\"attempt\":%d,\"silent_ms\":%lld,\"callbacks\":%lu"
-               ",\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d,\"result\":\"%s\"",
+               ",\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d,\"result\":\"%s\""
+               ",\"event_subscribe_rc\":%d,\"event_accepted\":%d",
            attempt, (long long)silent_ms, callbacks, result.count, result.batch_rc, accepted,
-           accepted == result.count ? "ok" : accepted ? "partial" : "failed");
+           accepted == result.count ? "ok" : accepted ? "partial" : "failed",
+           g_event_subscribe_rc, g_events_accepted);
     jb_emit(&j);
     pthread_mutex_unlock(&g_mu);
 }

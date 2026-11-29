@@ -111,6 +111,8 @@ static int run_queue_tests(void) {
     CHECK(event.payload_len == 1 && event.payload[0] == 0x7E);
     CHECK(strcmp(diag_event_name(event.id), "LTE_RRC_OUT_OF_SERVICE") == 0);
     CHECK(strcmp(diag_event_rat(event.id), "LTE") == 0);
+    CHECK(strcmp(diag_event_name(418), "CM_SYSTEM_MODE") == 0);
+    CHECK(strcmp(diag_event_rat(418), "RADIO") == 0);
     struct diag_event_view first_event = event;
     CHECK(diag_event_next(events, sizeof events, &event_pos, &event) == 1);
     CHECK(event.id == 3189 && event.time_bytes == 8 && event.payload_len == 4);
