@@ -2478,7 +2478,8 @@ class RootDiagViewModel internal constructor(
             "lte_dl_sched", "lte_ul_sched", "lte_ul_pwr", "lte_ul_tx", "lte_pucch_power", "lte_pucch_tx",
             "lte_rank", "lte_ca", "ims_media",
         )
-        val processObservationTypes = setOf("rrc", "nas", "sip", "nr_rach", "cell_change")
+        val processObservationTypes =
+            setOf("rrc", "nas", "sip", "nr_rach", "cell_change", "nas_pdu", "nas_qos", "nas_release")
         val signalingTypes = setOf(
             "rrc", "nas", "nas_pdu", "nas_qos", "nas_mm", "nas_release", "sip", "event", "nr_rach",
             "ims_call", "ims_reg", "ims_session", "ims_reg_log", "ims_state", "cell_change",

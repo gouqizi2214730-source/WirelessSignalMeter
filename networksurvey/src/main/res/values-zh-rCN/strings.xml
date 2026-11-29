@@ -1084,6 +1084,9 @@
     <string name="diag_pe_rrc_reestablishment_in_progress">RRC 重建进行中</string>
     <string name="diag_pe_rrc_reestablishment_success">RRC 重建成功</string>
     <string name="diag_pe_rrc_reestablishment_failure">RRC 重建失败</string>
+    <string name="diag_pe_redirection_request">重定向请求</string>
+    <string name="diag_pe_redirection_in_progress">目标网络接入中</string>
+    <string name="diag_pe_redirection_success">目标网络接入完成</string>
     <string name="diag_pe_access_request">RRC 接入请求</string>
     <string name="diag_pe_access_in_progress">RRC 接入进行中</string>
     <string name="diag_pe_access_success">RRC 接入成功</string>
@@ -1100,6 +1103,18 @@
     <string name="diag_pe_registration_accept">5GS 注册接受</string>
     <string name="diag_pe_registration_complete">5GS 注册完成</string>
     <string name="diag_pe_registration_failure">5GS 注册失败</string>
+    <string name="diag_pe_service_request">Service Request</string>
+    <string name="diag_pe_service_accept">Service Accept</string>
+    <string name="diag_pe_service_failure">Service Reject</string>
+    <string name="diag_pe_detach_request">Detach 请求</string>
+    <string name="diag_pe_detach_accept">Detach 接受</string>
+    <string name="diag_pe_pdu_session_established">PDU 会话建立</string>
+    <string name="diag_pe_pdu_session_modified">PDU 会话修改</string>
+    <string name="diag_pe_qos_flow_update">QoS Flow 更新</string>
+    <string name="diag_pe_pdu_session_release">PDU 会话释放</string>
+    <string name="diag_pe_bearer_activation_request">默认承载激活请求</string>
+    <string name="diag_pe_dedicated_bearer_request">专用承载激活请求</string>
+    <string name="diag_pe_bearer_release">承载释放</string>
     <string name="diag_pe_call_attempt">呼叫尝试</string>
     <string name="diag_pe_call_progress">呼叫进展</string>
     <string name="diag_pe_call_alerting">呼叫振铃</string>
@@ -1124,6 +1139,8 @@
     <string name="diag_nc_reestablishment_request_is_not_rlf_cause">重建请求证明发生了恢复尝试，但仅凭原因不能统计无线链路失败。</string>
     <string name="diag_nc_reestablishment_response_is_not_success">收到重建响应不代表重建过程已经完成。</string>
     <string name="diag_nc_reestablishment_complete_is_not_rlf_cause">重建完成确认恢复成功，但不能单独证明最初的无线失败原因。</string>
+    <string name="diag_nc_redirection_release_is_not_target_access">带重定向载波信息的释放消息不能证明终端已经接入目标网络。</string>
+    <string name="diag_nc_observed_bearer_change_is_not_session_kpi">观测到承载或 QoS 变化，不等于具备完整的会话成功率统计口径。</string>
     <string name="diag_nc_msg2_is_not_contention_resolution">有 TA 只说明看到了 Msg2（RAR），不是 Msg4 竞争解决，也不是 RRC 建立成功。</string>
     <string name="diag_nc_missing_ta_is_not_prach_failure">这次尝试没有 Msg2 的 TA。这不是 PRACH 失败，日志里也可能只是没有 Msg2。</string>
     <string name="diag_nc_setup_is_not_access_success">看到网络下发的建立消息，还要看到终端的完成消息才记为接入成功。</string>
