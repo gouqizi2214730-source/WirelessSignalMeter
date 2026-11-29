@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
@@ -208,6 +209,19 @@ internal fun DiagRecord.title(): String = data.optString("display_msg").ifBlank 
             else recordNames[type] ?: type
         }
     }
+}
+
+/**
+ * The message as it went over the air, for the copy action (#56): RRC/NAS PDUs as
+ * contiguous lowercase hex, and a modem SIP message as its full text. Null when the
+ * collector did not capture the original bytes (logcat SIP, measurements, events).
+ */
+internal fun DiagRecord.rawStream(): String? {
+    rawPdu?.let { return it.hex() }
+    if (type == "sip" && source == "0x156E") {
+        return data.optString("decoded_tree_private").takeIf(String::isNotBlank)
+    }
+    return null
 }
 
 internal fun DiagRecord.isEstimated(): Boolean = data.optInt("tentative") == 1 || data.optInt("guess") == 1
@@ -1126,6 +1140,25 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
         } else tree
     }
     val copied = stringResource(R.string.value_copied_to_clipboard)
+    val rawStream = remember(record) { record.rawStream() }
+    var confirmRawCopy by remember { mutableStateOf(false) }
+    val copyRaw = {
+        rawStream?.let { copyTextToClipboard(context, record.title(), it, copied) }
+        Unit
+    }
+    AppDialog(
+        show = confirmRawCopy,
+        title = stringResource(R.string.diag_copy_raw),
+        onDismissRequest = { confirmRawCopy = false },
+        confirmText = stringResource(R.string.diag_copy),
+        dismissText = stringResource(android.R.string.cancel),
+        onConfirm = {
+            confirmRawCopy = false
+            copyRaw()
+        },
+    ) {
+        Text(stringResource(R.string.diag_copy_raw_private_warning))
+    }
     val protocol = stringResource(record.protocol.label)
     val heading = record.signalingHeading(protocol)
     val info = record.signalingInfo(protocol)
@@ -1161,6 +1194,21 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
                                 if (record.isEstimated()) DiagEstimate()
                                 if (warning.isNotBlank()) Text(warning, color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.labelMedium)
+                                if (rawStream != null) {
+                                    TextButton(onClick = {
+                                        // The raw stream cannot be masked; ask first unless private fields are already shown.
+                                        if (showPrivateFields) copyRaw() else confirmRawCopy = true
+                                    }) {
+                                        Icon(Icons.Rounded.ContentCopy, contentDescription = null)
+                                        Text(
+                                            stringResource(
+                                                if (record.rawPdu?.truncated == true) R.string.diag_copy_raw_truncated
+                                                else R.string.diag_copy_raw,
+                                            ),
+                                            modifier = Modifier.padding(start = 6.dp),
+                                        )
+                                    }
+                                }
                                 if (hasPrivateFields) {
                                     TextButton(onClick = {
                                         val next = !showPrivateFields
