@@ -78,36 +78,6 @@
 
     <!-- Small pill/chip text over pill_background, mirroring the Compose NetworkTag component.
          No autosize on purpose: pills wrap in their Flexbox parent at large font scales. -->
-    <style name="PillText" parent="TextAppearance.AppCompat">
-        <item name="android:textSize">11sp</item>
-        <item name="android:textStyle">bold</item>
-        <item name="android:textColor">@color/normalText</item>
-        <item name="android:background">@drawable/pill_background</item>
-        <item name="android:paddingStart">7dp</item>
-        <item name="android:paddingEnd">7dp</item>
-        <item name="android:paddingTop">2dp</item>
-        <item name="android:paddingBottom">2dp</item>
-        <item name="android:maxLines">1</item>
-    </style>
-
-
-
-
-
-    <style name="StandardText" parent="TextAppearance.AppCompat">
-        <item name="android:textSize">16sp</item>
-        <item name="android:autoSizeMaxTextSize">16sp</item>
-        <item name="android:autoSizeMinTextSize">6sp</item>
-        <item name="android:maxLines">1</item>
-        <item name="android:autoSizeTextType">uniform</item>
-        <item name="android:autoSizeStepGranularity">2sp</item>
-        <item name="android:gravity">center</item>
-        <item name="android:textColor">@color/normalText</item>
-        <item name="android:layout_marginTop">@dimen/x_small_margin</item>
-        <item name="android:layout_marginBottom">@dimen/x_small_margin</item>
-        <item name="android:layout_marginStart">@dimen/small_margin</item>
-        <item name="android:layout_marginEnd">@dimen/small_margin</item>
-    </style>
 
 
 
@@ -115,16 +85,11 @@
 
 
 
-    <style name="SmallLabelText" parent="TextAppearance.AppCompat">
-        <item name="android:textSize">12sp</item>
-        <item name="android:autoSizeMaxTextSize">12sp</item>
-        <item name="android:autoSizeMinTextSize">6sp</item>
-        <item name="android:maxLines">1</item>
-        <item name="android:autoSizeTextType">uniform</item>
-        <item name="android:autoSizeStepGranularity">2sp</item>
-        <item name="android:textColor">@color/fadedText</item>
-        <item name="android:gravity">center</item>
-    </style>
+
+
+
+
+
 
 
 

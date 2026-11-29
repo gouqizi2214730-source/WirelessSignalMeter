@@ -2,20 +2,12 @@
 <resources>
     <!-- 浅色主题色板(Light)；深色见 values-night/colors.xml -->
     <color name="colorAccent">#03A9F4</color>
-    <color name="colorCardDark">#FFFFFF</color>
-    <color name="colorCardDarkTitle">#6603A9F4</color>
-    <color name="activeTabColor">#171C1F</color>
-    <color name="normalText">#171C1F</color>
     <color name="fadedText">#6E6E6E</color>
     <color name="rssi_green">#388E3C</color>
     <color name="rssi_yellow">#FBC02D</color>
     <color name="rssi_orange">#F57C00</color>
     <color name="rssi_red">#D32F2F</color>
     <color name="rssi_deep_red">#D50000</color>
-    <color name="general_tower_dark">#DEE3E6</color>
-    <color name="serving_cell_dark">#4DA6FF</color>
-    <color name="general_tower_light">#606060</color>
-    <color name="serving_cell_light">#005CBF</color>
     <color name="md_theme_primary">#0F6681</color>
     <color name="md_theme_onPrimary">#FFFFFF</color>
     <color name="md_theme_primaryContainer">#BCE9FF</color>
