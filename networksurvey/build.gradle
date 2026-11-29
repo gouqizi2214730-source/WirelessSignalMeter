@@ -45,7 +45,6 @@ android {
 
     defaultConfig {
         buildConfigField "String", "MESSAGING_API_VERSION", "\"${libs.versions.networkSurveyMessaging.get()}\""
-        buildConfigField 'String', "NS_API_KEY", "\"${nsApiKey}\""
         applicationId "com.wireless.signalmeter.new"
         minSdkVersion 33
         targetSdkVersion 37
@@ -314,8 +313,6 @@ dependencies {
     implementation(libs.androidx.constraintlayout)
     implementation(libs.androidx.recyclerview)
 
-    implementation(libs.vico.compose.m3)
-
     implementation(libs.zxing.core)
 
     implementation(libs.androidx.room.common)
@@ -333,9 +330,6 @@ dependencies {
     implementation files('libs/BaiduMapSDK_Map-7.6.7.aar')
     implementation files('libs/base-7.6.7.aar')
     implementation files('libs/common-1.0.42.aar')
-
-    implementation(libs.retrofit)
-    implementation(libs.retrofit.converter.gson)
 
     implementation(libs.androidx.work.runtime)
 

@@ -48,9 +48,7 @@ geopackage = "6.7.5"
 commonsCsv = "1.14.1"
 constraintlayout = "2.2.2"
 recyclerview = "1.4.0"
-vico = "3.2.3"
 zxing = "3.5.4"
-retrofit = "3.0.0"
 workRuntime = "2.11.2"
 annotation = "1.10.0"
 junit = "4.13.2"
@@ -118,8 +116,6 @@ androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-
 androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose" }
 
 # Networking / serialization
-retrofit = { module = "com.squareup.retrofit2:retrofit", version.ref = "retrofit" }
-retrofit-converter-gson = { module = "com.squareup.retrofit2:converter-gson", version.ref = "retrofit" }
 protobuf-java-util = { module = "com.google.protobuf:protobuf-java-util", version.ref = "protobufJavaUtil" }
 
 # Craxiom / survey messaging
@@ -133,7 +129,6 @@ timber = { module = "com.jakewharton.timber:timber", version.ref = "timber" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 geopackage-android = { module = "mil.nga.geopackage:geopackage-android", version.ref = "geopackage" }
 commons-csv = { module = "org.apache.commons:commons-csv", version.ref = "commonsCsv" }
-vico-compose-m3 = { module = "com.patrykandpatrick.vico:compose-m3", version.ref = "vico" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 
 

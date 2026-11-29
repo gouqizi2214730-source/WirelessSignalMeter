@@ -11,7 +11,6 @@ import com.craxiom.messaging.NrRecord;
 import com.craxiom.messaging.NrRecordData;
 import com.craxiom.messaging.UmtsRecord;
 import com.craxiom.messaging.UmtsRecordData;
-import com.craxiom.networksurvey.data.api.Tower;
 import com.craxiom.networksurvey.model.CellularProtocol;
 import com.craxiom.networksurvey.model.CellularRecordWrapper;
 import com.craxiom.networksurvey.model.NrRecordWrapper;
@@ -676,22 +675,6 @@ public class CellularUtils
     public static boolean isSecondaryServing(ConnectionStatus status)
     {
         return status == ConnectionStatus.SECONDARY_SERVING;
-    }
-
-    /**
-     * Get the ID used to identify a tower on the map. This is NOT the CGI because I wanted to
-     * include the TAC for LTE and NR, but the CGI doesn't include the TAC.
-     */
-    public static String getTowerId(Tower tower)
-    {
-        if (tower == null)
-        {
-            return "";
-        }
-
-        String mcc = tower.getMcc() != null ? tower.getMcc() : "0";
-        String mnc = tower.getMnc() != null ? tower.getMnc() : "0";
-        return mcc + mnc + tower.getArea() + tower.getCid();
     }
 
     /**
