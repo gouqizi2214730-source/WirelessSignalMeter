@@ -2151,15 +2151,10 @@ static void parse_lte_b17f(const uint8_t *b, int n) {
     snprintf(g_lte.src, sizeof(g_lte.src), "B17F");
 }
 
-#include "lte_b193_sinr.h"
+#include "lte_b193_cell.h"
 /* --- 0xB193 LTE ML1 serving cell meas response (subpacket 0x19) --- */
-/* B193 subpacket 0x19 v66 (SM8750). Field replay and qcom-band-menu B193_LAYOUTS:
-   subpkt body: earfcn u32 @0, cell count in byte 4 low 3 bits, then cells of 144 bytes from byte 8.
-   cell: RX mask at byte 0, PCI at bit 64, CC at bit 76, serving flag at bit 79,
-         u32 @44 RSRP bits0-11 / filtered RSRP bits12-23 (x/16-180 dBm)  -> matches LTE measurementReport PCell RSRP
-         u32 @56 RSRQ bits0-9 / filtered RSRQ bits20-31 (x/16-30 dB)     -> matches MR RSRQ and B17F
-         u32 @68 RSSI bits0-10 (x/16-110 dBm)                              -> matches B17F RSSI
-   RX SINR: 10-bit codes at bits 832/842/864/874, expressed as code/10 - 20 dB. */
+/* Field offsets and the run10 QMDL cross-check live in lte_b193_cell.h.
+ * v36/v48/v50/v66 subpacket headers differ; see parse_lte_b193 below. */
 /* 2.3: in RRC connected B193 arrives ~75x/s (run9: 12,825 packets in 170 s, 5.5 MB/h of JSON). The serving cell
    state still updates on every packet; the lte_meas JSON line is limited to one per cell every 500 ms with the mean
    RSRP/RSRQ/RSSI/SINR over the window. The raw QMDL keeps every packet. */
@@ -2182,17 +2177,13 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
     int neighbors = 0, neighbor_sinr = 0, invalid_sinr = 0;
     for (int c = 0; c < ncells; c++) {
         const uint8_t *cb = sb + 8 + c * 144;
-        uint16_t v0 = rd16(cb + 8);
-        int pci = v0 & 0x1ff, cc = (v0 >> 12) & 7, is_serving = v0 >> 15;
-        uint32_t wr = rd32(cb + 44), wq = rd32(cb + 56), ws = rd32(cb + 68);
-        double rsrp = -180.0 + (wr & 0xfff) / 16.0, rsrp_f = -180.0 + ((wr >> 12) & 0xfff) / 16.0;
-        double rsrq = -30.0 + (wq & 0x3ff) / 16.0, rsrq_f = -30.0 + ((wq >> 20) & 0xfff) / 16.0;
-        double rssi = -110.0 + (ws & 0x7ff) / 16.0;
-        if (pci > 503 || rsrp < -144 || rsrp > -40) continue;
-        struct lte_b193_sinr sn;
-        lte_b193_v66_sinr(cb, &sn);
-        double sinr = sn.combined;
-        int rx_mask = cb[0] & 15;
+        struct lte_b193_v66_cell cell;
+        lte_b193_v66_cell(cb, &cell);
+        if (!cell.valid) continue;
+        int pci = cell.pci, cc = cell.cc, is_serving = cell.is_serving, rx_mask = cell.rx_mask;
+        double rsrp = cell.rsrp, rsrp_f = cell.rsrp_filt, rsrq = cell.rsrq, rsrq_f = cell.rsrq_filt;
+        double rssi = cell.rssi;
+        double sinr = cell.sinr.combined;
         if (!is_serving) {
             neighbors++;
             if (sinr != NA_F) neighbor_sinr++;
@@ -2210,7 +2201,7 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
             if (a->sinr_count) jb_f(&j, "sinr", a->sinr / a->sinr_count);
             if (is_serving) {
                 /* RSRP/RSRQ chain layout is known for Rx0/Rx1 only.
-                   SINR is every chain in this packet's RX mask, same sample as sinr. */
+                    SINR is every chain in this packet's RX mask, same sample as sinr. */
                 static const int rp_bit[] = { 202, 236 }, rq_bit[] = { 384, 404 };
                 static const char *const rp_name[] = { "rsrp_rx0", "rsrp_rx1" };
                 static const char *const rq_name[] = { "rsrq_rx0", "rsrq_rx1" };
@@ -2222,12 +2213,12 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
                     if (rp >= -160 && rp <= -20) jb_f(&j, rp_name[rx], rp);
                     if (raw_rq && rq <= 5) jb_f(&j, rq_name[rx], rq);
                 }
-                if (sn.combined > NA_F + 1) jb_f(&j, "sinr_max", sn.combined);
+                if (cell.sinr.combined > NA_F + 1) jb_f(&j, "sinr_max", cell.sinr.combined);
                 for (int rx = 0; rx < 4; rx++) {
-                    if (!(sn.valid_mask & (1 << rx))) continue;
+                    if (!(cell.sinr.valid_mask & (1 << rx))) continue;
                     char key[16];
                     snprintf(key, sizeof(key), "sinr_rx%d", rx);
-                    jb_f(&j, key, sn.rx[rx]);
+                    jb_f(&j, key, cell.sinr.rx[rx]);
                 }
             }
             jb_add(&j, ",\"n\":%d,\"subver\":66", a->n);
@@ -2240,8 +2231,8 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
             g_lte.t_meas = tm; snprintf(g_lte.src, sizeof(g_lte.src), "B193");
             if (sinr != NA_F) {
                 g_lte.sinr = sinr; g_lte.t_sinr = tm;
-                g_lte.sinr_rx_mask = sn.valid_mask;
-                for (int rx = 0; rx < 4; rx++) g_lte.sinr_rx[rx] = sn.rx[rx];
+                g_lte.sinr_rx_mask = cell.sinr.valid_mask;
+                for (int rx = 0; rx < 4; rx++) g_lte.sinr_rx[rx] = cell.sinr.rx[rx];
                 snprintf(g_lte.sinr_src, sizeof(g_lte.sinr_src), "B193");
                 snprintf(g_lte.sinr_agg, sizeof(g_lte.sinr_agg), "max_rx");
             }
@@ -2278,14 +2269,18 @@ static void parse_lte_b193(const uint8_t *b, int n) {
             int pci = v0 & 0x1ff, scell_idx = (v0 >> 9) & 7, is_scell = (v0 >> 12) & 1;
             if (pci > 503) continue;
             const uint8_t *rb = cb + 16;
-            /* The v48/v50 bit offsets are carried over from the v36 replay and
-               are not settled against a QMDL frame. The 2026-11-27 Redmi K30
-               export reported rsrp=+10 dBm together with rsrq=-30 and
-               rssi=-110, the last two being exactly the formula floors, i.e.
-               those bit fields read as zero. That reading is not usable, and
-               without a window check it overwrites the serving cell and the UI
-               shows RSRP=+10. Apply the physical window the v66 path already
-               has, so an unsettled offset cannot publish a value. */
+            /* The v48/v50 bit offsets are carried over from the v36 replay and are
+                NOT settled: v66 modems (SM8750, run10 QMDL 2026-11-29) never emit
+                these subpacket versions, so the capture pipeline cannot calibrate
+                them by itself and they need a QMDL from an older modem (SD765G
+                class) camped on LTE — tools/b193_calibrate.py prints the version
+                histogram for such a capture. Until then the offsets stay guesswork:
+                the 2026-11-27 Redmi K30 export reported rsrp=+10 dBm together with
+                rsrq=-30 and rssi=-110, the last two being exactly the formula
+                floors, i.e. those bit fields read as zero. That reading is not
+                usable, and without a window check it overwrites the serving cell
+                and the UI shows RSRP=+10. Apply the physical window the v66 path
+                already has, so an unsettled offset cannot publish a value. */
             double rsrp = -180.0 + lebits(rb, 108, 12) * 0.0625 + 40.0;
             if (rsrp < -144.0 || rsrp > -40.0) continue;
             double rsrq = -30.0 + lebits(rb, 224, 10) * 0.0625;
