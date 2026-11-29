@@ -21,15 +21,12 @@
     <!-- CDR 帮助对话框 -->
     <!-- 文件/MQTT 帮助对话框 -->
     <!-- 任务 ID -->
-	<string name="mission_id_card_title">任务 ID</string>
-    <string name="mission_id_copied">任务 ID 已复制</string>
     <!-- 任务 ID 帮助对话框 -->
     <string name="background_location_permission_rationale_title">后台位置权限</string>
     <string name="background_location_permission_rationale">无线无忧在测试任务或日志记录于后台运行时，使用后台位置权限为测量记录和轨迹补充位置。
         \n\n如需后台定位，请在下一页的 Android 设置中选择 <b>始终允许</b>。</string>
     <string name="open_settings">打开设置</string>
     <string name="deny_permission">拒绝权限</string>
-    <string name="drawer_menu_description">菜单导航按钮</string>
     <string name="turn_on_wifi">请打开 Wi-Fi</string>
     <string name="settings_not_available">此设备不支持设置界面</string>
     <string name="turn_on_bluetooth">请打开蓝牙</string>
@@ -291,7 +288,6 @@
     <string name="allow_intent_control_description">允许其他应用开始或停止录制</string>
     <string name="allow_intent_control_summary_on">其他应用可以开始和停止录制</string>
     <string name="allow_intent_control_summary_off">已关闭外部录制控制</string>
-    <string name="pref_file_location_output_title">位置</string>
     <string name="acknowledgments_title">开源致谢</string>
     <string name="acknowledgments_license_title">开源与许可</string>
     <string name="acknowledgments_upstream_notice">无线无忧（WirelessSignalMeter）基于 christianrowlands/android-network-survey，遵循 Apache License 2.0。以下列出上游项目、相关实现参考与主要依赖的许可。</string>

@@ -15,8 +15,6 @@
     <!-- File/MQTT Help Dialog -->
 
     <!-- Mission ID -->
-    <string name="mission_id_card_title">Mission ID</string>
-    <string name="mission_id_copied">Mission ID copied</string>
 
     <!-- Mission ID Help Dialog -->
 
@@ -31,7 +29,6 @@
 
     <string name="version_suffix" translatable="false" />
 
-    <string name="drawer_menu_description">Menu navigation button</string>
 
     <string name="turn_on_wifi">Please turn on Wi-Fi</string>
     <string name="settings_not_available">Settings screen not available on this device</string>
@@ -388,7 +385,6 @@
 
 
 
-    <string name="pref_file_location_output_title">Location</string>
 
     <string name="acknowledgments_title">Open Source Acknowledgments</string>
     <string name="acknowledgments_license_title">Open source and licenses</string>

@@ -3,11 +3,7 @@
     <!-- 浅色主题色板(Light)；深色见 values-night/colors.xml -->
     <color name="colorAccent">#03A9F4</color>
     <color name="fadedText">#6E6E6E</color>
-    <color name="rssi_green">#388E3C</color>
-    <color name="rssi_yellow">#FBC02D</color>
     <color name="rssi_orange">#F57C00</color>
-    <color name="rssi_red">#D32F2F</color>
-    <color name="rssi_deep_red">#D50000</color>
     <color name="md_theme_primary">#0F6681</color>
     <color name="md_theme_onPrimary">#FFFFFF</color>
     <color name="md_theme_primaryContainer">#BCE9FF</color>
@@ -59,28 +55,17 @@
     <!-- Seed 主题色（浅色）：用于 ThemeColorResolver 动态着色 XML 层控件，与 Compose seed 一致 -->
     <color name="seed_teal_primary">#0F6681</color>
     <color name="seed_teal_primary_dark">#20A1C7</color>
-    <color name="seed_teal_container">#6603A9F4</color>
-    <color name="seed_teal_container_dark">#6630A9C7</color>
 
     <color name="seed_blue_primary">#1565C0</color>
     <color name="seed_blue_primary_dark">#90CAF9</color>
-    <color name="seed_blue_container">#66D6E4FF</color>
-    <color name="seed_blue_container_dark">#66004A8A</color>
 
     <color name="seed_green_primary">#2E7D32</color>
     <color name="seed_green_primary_dark">#9ED9A1</color>
-    <color name="seed_green_container">#66B9F0BB</color>
-    <color name="seed_green_container_dark">#661B5E20</color>
 
     <color name="seed_purple_primary">#7B1FA2</color>
     <color name="seed_purple_primary_dark">#CFBCF2</color>
-    <color name="seed_purple_container">#66E9DDFF</color>
-    <color name="seed_purple_container_dark">#665B1E7E</color>
 
     <color name="seed_orange_primary">#E65100</color>
     <color name="seed_orange_primary_dark">#FFB591</color>
-    <color name="seed_orange_container">#66FFDBC7</color>
-    <color name="seed_orange_container_dark">#667A3900</color>
 
-    <color name="seed_on_container">#FFFFFF</color>
 </resources>

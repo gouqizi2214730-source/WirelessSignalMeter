@@ -18,16 +18,6 @@
 -->
 <resources>
     <!-- Status -->
-    <string-array name="sort_sats">
-        <item>Constellation</item>
-        <item>Carrier Frequency</item>
-        <item>Signal Strength</item>
-        <item>Used in Fix</item>
-        <item>Constellation, Carrier Frequency</item>
-        <item>Constellation, Signal Strength</item>
-        <item>Constellation, Used in Fix</item>
-        <item>AGC</item>
-    </string-array>
 
     <!-- Let the user choose between map views -->
 

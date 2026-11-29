@@ -57,13 +57,8 @@
 
     <!-- Seed 主题色(深色)：供 ThemeColorResolver 动态着色 XML 层控件，与 Compose seed 一致 -->
     <color name="seed_teal_primary_dark">#20A1C7</color>
-    <color name="seed_teal_container_dark">#004D63</color>
     <color name="seed_blue_primary_dark">#8DB8FF</color>
-    <color name="seed_blue_container_dark">#22406E</color>
     <color name="seed_green_primary_dark">#8FD7A4</color>
-    <color name="seed_green_container_dark">#1F5130</color>
     <color name="seed_purple_primary_dark">#D8B6FF</color>
-    <color name="seed_purple_container_dark">#503A70</color>
     <color name="seed_orange_primary_dark">#FFB788</color>
-    <color name="seed_orange_container_dark">#5C3D1B</color>
 </resources>
