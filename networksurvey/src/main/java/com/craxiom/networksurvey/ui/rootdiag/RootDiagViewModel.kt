@@ -1020,6 +1020,12 @@ class RootDiagViewModel internal constructor(
         var maxStatusGapMs = 0L
         var statusStalls = 0
         var statusStalled = false
+        /* The native snapshot loop reports how long it waited for its own lock
+           and how long the QMDL flush took: those are the only two ways the
+           periodic status line can be delayed. */
+        var maxSnapLockMs = 0L
+        var maxSnapQmdlMs = 0L
+        var snapshotStalls = 0
         /* Liveness diagnostics. A 2026-11-27 export showed a run that stayed
            "running" for 223 s while its last status was at 29 s: the loop ran
            but the heartbeat path never fired. These markers make the stall
@@ -1364,6 +1370,13 @@ class RootDiagViewModel internal constructor(
             linesSinceStatus = 0L
             hasModemPackets = value.optLong("pkts") > 0
             lastHeartbeat = now
+            val snapLock = value.optLong("snap_lock_ms")
+            val snapQmdl = value.optLong("snap_qmdl_ms")
+            if (snapLock > 0 || snapQmdl > 0) {
+                if (snapLock > maxSnapLockMs) maxSnapLockMs = snapLock
+                if (snapQmdl > maxSnapQmdlMs) maxSnapQmdlMs = snapQmdl
+                snapshotStalls++
+            }
             overlayDropped = value.optLong("decode_dropped")
         }
 
@@ -2418,6 +2431,9 @@ class RootDiagViewModel internal constructor(
                     .put("slowest_publish_ms", slowestPublishMs)
                     .put("max_status_gap_ms", maxStatusGapMs)
                     .put("status_stalls", statusStalls)
+                    .put("max_snap_lock_ms", maxSnapLockMs)
+                    .put("max_snap_qmdl_ms", maxSnapQmdlMs)
+                    .put("snapshot_stalls", snapshotStalls)
                     .put("invalid_lines", invalidLineCount))
             DiagJournal.append(app, redactDiagnostic(run))
         }

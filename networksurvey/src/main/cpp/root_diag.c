@@ -5994,6 +5994,12 @@ static void emit_serving_locked(const struct serving *s) {
 
 static int64_t g_start_mono;
 
+/* Snapshot-loop stall accounting. A 2026-11-28 export showed the periodic
+ * "status" line missing for up to 754 s while other records still arrived;
+ * these two values name the slow step (lock wait vs QMDL flush) on the next
+ * status line so the stall is measurable instead of inferred. */
+static long long g_snap_lock_ms, g_snap_qmdl_ms;
+
 struct dci_mask_result { int count, batch_rc, accepted; };
 static struct dci_mask_result g_base_mask, g_details_mask;
 static int g_dci_init_rc = -1, g_dci_init_errno;
@@ -6048,6 +6054,8 @@ static void emit_status_locked(const char *state, int rc) {
            g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts);
     if (g_last_pkt_mono) jb_add(&j, ",\"last_pkt_age_s\":%lld",
                                 (long long)((mono_ms() - g_last_pkt_mono) / 1000));
+    if (g_snap_lock_ms > 0) jb_add(&j, ",\"snap_lock_ms\":%lld", g_snap_lock_ms);
+    if (g_snap_qmdl_ms > 0) jb_add(&j, ",\"snap_qmdl_ms\":%lld", g_snap_qmdl_ms);
     if (g_nr_ca_subscribe_attempted) jb_i(&j, "b9a7_subscribe_rc", g_nr_ca_subscribe_rc);
     jb_add(&j, ",\"log_counts\":{");
     const char *separator = "";
@@ -6426,15 +6434,23 @@ int main(int argc, char **argv) {
                 request_mask_work(0, LIVE_MASK_RECOVER);
             }
         }
+        int64_t lock_started = mono_ms();
         pthread_mutex_lock(&g_mu);
+        long long lock_wait = mono_ms() - lock_started;
+        /* Heartbeat first: the periodic status line must never queue behind the
+           QMDL file work below, or the app's watchdog sees a silent collector
+           while records are still being decoded (2026-11-28 exports). The
+           previous iteration's stall (if any) rides along in this line. */
+        emit_status_locked("running", 0);
+        emit_serving_locked(&g_lte);
+        emit_serving_locked(&g_nr);
+        int64_t qmdl_started = mono_ms();
         if (g_qmdl_fd >= 0 && !g_qmdl_error) qmdl_flush(g_qmdl_fd);
+        int64_t qmdl_ms = mono_ms() - qmdl_started;
         int finish_qmdl = g_qmdl_fd >= 0 && (g_qmdl_limit || g_qmdl_error);
         unsigned actions = live_mask_actions(now - connected_at, g_total_pkts, live_requested);
         if (actions & LIVE_MASK_ADD_DETAILS) g_live_details_before_first_packet = g_total_pkts == 0;
         if (g_qmdl_fd >= 0 && !finish_qmdl) qmdl_status_locked("recording");
-        emit_serving_locked(&g_lte);
-        emit_serving_locked(&g_nr);
-        emit_status_locked("running", 0);
         uc_tick(ev_ms());
         if (g_lc_start && now_ms() - g_lc_start >= 20000 && !g_lc_fmt && !g_reg.lc_imsregi) {
             emit_ims_provider("samsung_logcat", "unavailable", "false", "no_samsung_ims_tags");
@@ -6444,6 +6460,9 @@ int main(int argc, char **argv) {
         }
         if (g_diag_ims_pkts) emit_ims_provider("qualcomm_diag", "available", "true", "0x156E");
         pthread_mutex_unlock(&g_mu);
+        /* Only report real stalls; the next status line carries them. */
+        g_snap_lock_ms = lock_wait >= 500 ? lock_wait : 0;
+        g_snap_qmdl_ms = qmdl_ms >= 500 ? qmdl_ms : 0;
         if (finish_qmdl) qmdl_stop(1);
         if (actions != LIVE_MASK_NONE && request_mask_work(0, actions)) live_requested |= actions;
         last_snapshot = now;
