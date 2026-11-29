@@ -34,16 +34,6 @@ object PlmnColorMapper {
         Color(0xFFF4511E), // Deep Orange 600
     )
 
-    /**
-     * Human-readable names for each palette color, indexed to match [PALETTE].
-     */
-    val PALETTE_NAMES = arrayOf(
-        "Red", "Pink", "Purple", "Deep Purple",
-        "Indigo", "Blue", "Light Blue", "Cyan",
-        "Teal", "Green", "Light Green", "Blue Grey",
-        "Brown", "Amber", "Orange", "Deep Orange"
-    )
-
     // Thread safety: this reference is replaced atomically via @Volatile. The map itself
     // is never mutated in place, so reads on any thread (including MapLibre's render thread)
     // always see a consistent snapshot.

@@ -46,10 +46,6 @@ import timber.log.Timber;
  */
 public class PreferenceUtils
 {
-    public static final int CAPABILITY_UNKNOWN = -1;
-    public static final int CAPABILITY_NOT_SUPPORTED = 0;
-    public static final int CAPABILITY_SUPPORTED = 1;
-    public static final int CAPABILITY_LOCATION_DISABLED = 2;
 
     /**
      * Maximum scan rate in seconds to prevent integer overflow when converting to milliseconds.

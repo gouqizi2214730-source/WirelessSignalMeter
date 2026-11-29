@@ -765,12 +765,6 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
             Manifest.permission.POST_NOTIFICATIONS
         )
 
-        @JvmField
-        val BLUETOOTH_PERMISSIONS = arrayOf(
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.BLUETOOTH_SCAN
-        )
-
         private const val ACCESS_BACKGROUND_LOCATION_PERMISSION_REQUEST_ID = 2
     }
 }
