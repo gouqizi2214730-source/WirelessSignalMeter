@@ -140,10 +140,6 @@
         <item name="android:textColor">@color/normalText</item>
     </style>
 
-    <style name="StatusText" parent="TextAppearance.AppCompat">
-        <item name="android:textSize">20sp</item>
-        <item name="android:textColor">#FFFFFF</item>
-    </style>
 
     <style name="StandardText" parent="TextAppearance.AppCompat">
         <item name="android:textSize">16sp</item>
@@ -219,49 +215,12 @@
         <item name="android:textStyle">bold</item>
     </style>
 
-    <style name="ListTitleText" parent="TextAppearance.AppCompat">
-        <item name="android:textSize">16sp</item>
-        <item name="android:textStyle">bold</item>
-        <item name="android:textColor">@color/colorAccent</item>
-    </style>
-
-    <style name="ListLabelText" parent="TextAppearance.AppCompat">
-        <item name="android:textSize">13sp</item>
-        <item name="android:textColor">@color/md_theme_outline</item>
-    </style>
-
-    <style name="ListContentText" parent="TextAppearance.AppCompat">
-        <item name="android:textSize">13sp</item>
-        <item name="android:textColor">@color/normalText</item>
-    </style>
 
 
-    <style name="sky_legend_label">
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_width">wrap_content</item>
-        <item name="android:textSize">@dimen/sky_legend_text_size_large</item>
-        <item name="android:textStyle">bold</item>
-    </style>
 
-    <style name="sky_legend_value">
-        <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_width">wrap_content</item>
-        <item name="android:textSize">@dimen/sky_legend_text_size_small</item>
-        <item name="android:textStyle">normal</item>
-    </style>
 
-    <style name="cn0_avg_value_in_view">
-        <item name="android:textSize">10sp</item>
-        <item name="android:textColor">@android:color/white</item>
-        <item name="android:paddingTop">3dp</item>
-        <item name="android:paddingBottom">3dp</item>
-        <item name="android:paddingLeft">6dp</item>
-        <item name="android:paddingRight">6dp</item>
-        <item name="android:background">@drawable/cn0_round_corner_background_in_view</item>
-    </style>
 
-    <style name="cn0_avg_value_used" parent="cn0_avg_value_in_view">
-        <item name="android:background">@drawable/cn0_round_corner_background_used_dark</item>
-    </style>
+
+
 
 </resources>

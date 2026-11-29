@@ -6,10 +6,8 @@
     <color name="colorCardDark">#10151C</color>
     <color name="activeTabColor">#DEE3E6</color>
     <color name="inactiveTabColor">#8A9296</color>
-    <color name="body_text_1_dark">#deffffff</color>
     <color name="normalText">#DEE3E6</color>
     <color name="fadedText">#9AA0A6</color>
-    <color name="not_in_view_sat">#66000000</color>
     <color name="md_theme_primary">#20A1C7</color>
     <color name="md_theme_onPrimary">#E1F2FA</color>
     <color name="md_theme_primaryContainer">#004D63</color>

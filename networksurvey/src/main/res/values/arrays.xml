@@ -33,26 +33,6 @@
 
     <!-- Help -->
 
-    <!-- CAUTION!!! The values in this array need to stay in sync with the code from
-    com.craxiom.networksurvey.ui.wifi.model.WifiListViewModel.apComparator -->
-    <string-array name="wifi_network_sort_options">
-        <item>Signal Strength</item>
-        <item>SSID</item>
-        <item>BSSID</item>
-        <item>Channel</item>
-        <item>Frequency</item>
-        <item>Security Type</item>
-    </string-array>
-
-    <!-- CAUTION!!! The values in this array need to stay in sync with the code from
-    com.craxiom.networksurvey.fragments.model.BluetoothViewModel.RecordSortedListCallback -->
-    <string-array name="bluetooth_sort_options">
-        <item>Signal Strength</item>
-        <item>Source Address</item>
-        <item>OTA Device Name</item>
-        <item>Supported Technologies</item>
-    </string-array>
-
     <string-array name="log_rollover_size_labels">
         <item>Never</item>
         <item>1</item>
@@ -100,8 +80,6 @@
         <item>2</item>
         <item>3</item>
     </string-array>
-
-
 
     <string-array name="measurement_unit_entries">
         <item>Metric (m, km, km/h)</item>
