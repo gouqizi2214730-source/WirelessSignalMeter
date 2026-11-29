@@ -1,6 +1,7 @@
 package com.craxiom.networksurvey.ui.main
 
 import android.os.SystemClock
+import android.view.View
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -38,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -289,10 +289,11 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
     HomeTabPage(R.string.home_signal, actions) { scrollBehavior ->
         Box(Modifier.fillMaxSize()) {
             // Keep the Android cellular fragment alive to serve the map and instant fallback.
-            Box(Modifier.matchParentSize().alpha(if (useRoot) 0f else 1f).then(
+            Box(Modifier.matchParentSize().then(
                 if (useRoot) Modifier.semantics { hideFromAccessibility() } else Modifier
             )) {
                 AndroidViewBinding(ContainerCellularFragmentBinding::inflate, Modifier.fillMaxSize()) {
+                    root.visibility = if (useRoot) View.GONE else View.VISIBLE
                     val cellular = cellularFragmentContainerView.getFragment<MainCellularFragment>()
                     cellular.topBarScroll.connection = scrollBehavior.nestedScrollConnection
                     fragment = cellular

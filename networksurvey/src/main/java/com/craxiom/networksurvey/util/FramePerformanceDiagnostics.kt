@@ -32,6 +32,9 @@ object FramePerformanceDiagnostics {
 
     private val framesByScreen = ConcurrentHashMap<String, AtomicLong>()
     private val hitchesByScreen = ConcurrentHashMap<String, AtomicLong>()
+    private val totalMaxByScreen = ConcurrentHashMap<String, AtomicLong>()
+    private val layoutMaxByScreen = ConcurrentHashMap<String, AtomicLong>()
+    private val drawMaxByScreen = ConcurrentHashMap<String, AtomicLong>()
     private val worstNs = AtomicLong()
     private val worstScreen = AtomicReference("")
 
@@ -57,6 +60,9 @@ object FramePerformanceDiagnostics {
 
         val at = screen
         framesByScreen.getOrPut(at) { AtomicLong() }.incrementAndGet()
+        updateMax(totalMaxByScreen.getOrPut(at) { AtomicLong() }, total)
+        updateMax(layoutMaxByScreen.getOrPut(at) { AtomicLong() }, metrics.getMetric(FrameMetrics.LAYOUT_MEASURE_DURATION))
+        updateMax(drawMaxByScreen.getOrPut(at) { AtomicLong() }, metrics.getMetric(FrameMetrics.DRAW_DURATION))
         if (total > HITCH_NS) hitchesByScreen.getOrPut(at) { AtomicLong() }.incrementAndGet()
         if (total > worstNs.get()) {
             worstNs.set(total)
@@ -93,10 +99,19 @@ object FramePerformanceDiagnostics {
         .put("worst_ms", worstNs.get().toDouble() / 1_000_000.0)
         .put("hitches_by_screen", counters(hitchesByScreen))
         .put("frames_by_screen", counters(framesByScreen))
+        .put("total_max_ms_by_screen", millisByScreen(totalMaxByScreen))
+        .put("layout_max_ms_by_screen", millisByScreen(layoutMaxByScreen))
+        .put("draw_max_ms_by_screen", millisByScreen(drawMaxByScreen))
 
     private fun counters(source: Map<String, AtomicLong>) = JSONObject().apply {
         source.entries.sortedByDescending { it.value.get() }.forEach { (name, value) ->
             put(name, value.get())
+        }
+    }
+
+    private fun millisByScreen(source: Map<String, AtomicLong>) = JSONObject().apply {
+        source.entries.sortedByDescending { it.value.get() }.forEach { (name, value) ->
+            put(name, value.get().toDouble() / 1_000_000.0)
         }
     }
 
