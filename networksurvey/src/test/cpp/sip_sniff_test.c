@@ -132,6 +132,24 @@ static int test_ipv4_udp(void) {
     return 0;
 }
 
+static int test_ipv4_tcp(void) {
+    static const uint8_t src[4] = { 10, 108, 3, 7 }, dst[4] = { 10, 1, 2, 3 };
+    const char *msg = "SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+    int plen = (int)strlen(msg);
+    uint8_t pkt[512];
+    int n = make_ipv4_tcp(pkt, src, dst, 5060, 5060, msg, plen);
+    struct sip_sniff_pkt p;
+    CHECK(sip_sniff_ipv4(pkt, n, &p));
+    CHECK(p.proto == 6);
+    CHECK(p.sport == 5060 && p.dport == 5060);
+    CHECK(p.payload_len == plen);
+    CHECK(!memcmp(p.payload, msg, (size_t)plen));
+    /* a data offset below 5 words is invalid */
+    pkt[32] = 0x10;
+    CHECK(!sip_sniff_ipv4(pkt, n, &p));
+    return 0;
+}
+
 static int test_ipv6_udp(void) {
     uint8_t src[16] = { 0x24, 0x08, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7 };
     uint8_t dst[16] = { 0x24, 0x08, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -240,6 +258,7 @@ static int run_all(void) {
     int rc;
     if ((rc = test_is_sip())) return rc;
     if ((rc = test_ipv4_udp())) return rc;
+    if ((rc = test_ipv4_tcp())) return rc;
     if ((rc = test_ipv6_udp())) return rc;
     if ((rc = test_tcp_reassembly())) return rc;
     if ((rc = test_tcp_flow_slots())) return rc;
