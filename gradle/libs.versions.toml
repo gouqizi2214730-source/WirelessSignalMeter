@@ -51,7 +51,6 @@ recyclerview = "1.4.0"
 vico = "3.2.3"
 zxing = "3.5.4"
 retrofit = "3.0.0"
-snakeyaml = "2.6"
 workRuntime = "2.11.2"
 annotation = "1.10.0"
 junit = "4.13.2"
@@ -122,7 +121,6 @@ androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-ru
 retrofit = { module = "com.squareup.retrofit2:retrofit", version.ref = "retrofit" }
 retrofit-converter-gson = { module = "com.squareup.retrofit2:converter-gson", version.ref = "retrofit" }
 protobuf-java-util = { module = "com.google.protobuf:protobuf-java-util", version.ref = "protobufJavaUtil" }
-snakeyaml = { module = "org.yaml:snakeyaml", version.ref = "snakeyaml" }
 
 # Craxiom / survey messaging
 network-survey-messaging = { module = "com.craxiom:network-survey-messaging", version.ref = "networkSurveyMessaging" }

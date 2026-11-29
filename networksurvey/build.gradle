@@ -336,7 +336,6 @@ dependencies {
 
     implementation(libs.retrofit)
     implementation(libs.retrofit.converter.gson)
-    implementation(libs.snakeyaml)
 
     implementation(libs.androidx.work.runtime)
 
