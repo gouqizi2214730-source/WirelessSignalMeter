@@ -178,19 +178,6 @@ public class GpsTestUtil
     }
 
     /**
-     * Returns the SBAS constellation type for a satellite for Android 6.0.1 and lower
-     *
-     * @param svid PRN provided by the GpsSatellite.getPrn() method method
-     * @return SbasType for the given GpsSatellite.getPrn() method
-     */
-    @SuppressLint("NewApi")
-    @Deprecated
-    public static SbasType getSbasConstellationTypeLegacy(int svid)
-    {
-        return getSbasConstellationType(svid + 87);
-    }
-
-    /**
      * Returns the satellite name for a satellite given the constellation type and svid.  For
      * Android 7.0 and higher.
      *
@@ -260,49 +247,6 @@ public class GpsTestUtil
     }
 
     /**
-     * Returns true if the app is running on a large screen device, false if it is not
-     *
-     * @return true if the app is running on a large screen device, false if it is not
-     */
-    public static boolean isLargeScreen(Context context)
-    {
-        return (context.getResources().getConfiguration().screenLayout
-                & Configuration.SCREENLAYOUT_SIZE_MASK) >= Configuration.SCREENLAYOUT_SIZE_XLARGE;
-    }
-
-    /**
-     * Returns true if the platform supports providing carrier frequencies for each satellite, false if it does not
-     *
-     * @return true if the platform supports providing carrier frequencies for each satellite, false if it does not
-     */
-    public static boolean isGnssCarrierFrequenciesSupported()
-    {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
-    }
-
-    /**
-     * Returns true if the platform supports providing vertical accuracy values and this location
-     * has vertical accuracy information, false if it does not
-     *
-     * @return true if the platform supports providing vertical accuracy values and this location
-     * has vertical accuracy information, false if it does not
-     */
-    public static boolean isVerticalAccuracySupported(Location location)
-    {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && location.hasVerticalAccuracy();
-    }
-
-    /**
-     * Returns true if the platform supports providing speed and bearing accuracy values, false if it does not
-     *
-     * @return true if the platform supports providing speed and bearing accuracy values, false if it does not
-     */
-    public static boolean isSpeedAndBearingAccuracySupported()
-    {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
-    }
-
-    /**
      * Creates a unique key to identify this satellite using a combination of both the svid and
      * constellation type
      *
@@ -312,39 +256,6 @@ public class GpsTestUtil
     public static String createGnssSatelliteKey(int svid, int constellationType)
     {
         return svid + " " + constellationType;
-    }
-
-    /**
-     * Returns the GNSS hardware year for the device, or null if the year couldn't be determined
-     *
-     * @return the GNSS hardware year for the device, or null if the year couldn't be determined
-     */
-    public static String getGnssHardwareYear()
-    {
-        java.lang.reflect.Method method;
-        LocationManager locationManager = (LocationManager) Application.get().getSystemService(Context.LOCATION_SERVICE);
-        try
-        {
-            method = locationManager.getClass().getMethod("getGnssYearOfHardware");
-            int hwYear = (int) method.invoke(locationManager);
-            if (hwYear == 0)
-            {
-                return "GNSS HW Year: " + "2015 or older";
-            } else
-            {
-                return "GNSS HW Year: " + hwYear;
-            }
-        } catch (NoSuchMethodException e)
-        {
-            Timber.e(e, "No such method exception: ");
-        } catch (IllegalAccessException e)
-        {
-            Timber.e(e, "Illegal Access exception: ");
-        } catch (InvocationTargetException e)
-        {
-            Timber.e(e, "Invocation Target Exception: ");
-        }
-        return null;
     }
 
     /**

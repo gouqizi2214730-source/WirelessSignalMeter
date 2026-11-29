@@ -65,30 +65,9 @@ object PlmnColorMapper {
     }
 
     /**
-     * Returns the Compose [Color] at the given palette index (clamped to 0–15).
-     */
-    fun getColorByIndex(index: Int): Color {
-        return PALETTE[index.coerceIn(0, PALETTE_SIZE - 1)]
-    }
-
-    /**
      * Returns the Compose [Color] for the given MCC/MNC combination.
      */
     fun getColor(mcc: String, mnc: String): Color {
         return PALETTE[getColorIndex(mcc, mnc)]
-    }
-
-    /**
-     * Returns the ARGB int color for the given MCC/MNC combination, suitable for
-     * Canvas or MapLibre usage.
-     */
-    fun getColorArgb(mcc: String, mnc: String): Int {
-        val c = PALETTE[getColorIndex(mcc, mnc)]
-        return android.graphics.Color.argb(
-            (c.alpha * 255).toInt(),
-            (c.red * 255).toInt(),
-            (c.green * 255).toInt(),
-            (c.blue * 255).toInt()
-        )
     }
 }

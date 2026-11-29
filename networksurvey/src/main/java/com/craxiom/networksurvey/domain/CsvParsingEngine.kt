@@ -264,12 +264,6 @@ object CsvParsingEngine {
         )
     }
 
-    /**
-     * 自动匹配解析：先按表头关键词 autoMap，再按映射解析。
-     * 等价旧 CsvParamParser.parse(InputStream) 的「自动匹配」语义。
-     */
-    fun parseAuto(inputStream: InputStream): ParseResult = parseBytes(readAllBytes(inputStream), null, false)
-
     private fun parseRequiredFields(fields: List<String>, indices: IntArray): EngineeringParam? {
         fun value(col: Int) = fields.getOrNull(indices[col])?.trim().orEmpty()
         fun whole(col: Int) = value(col).toIntOrNull() ?: value(col).toDoubleOrNull()?.let {

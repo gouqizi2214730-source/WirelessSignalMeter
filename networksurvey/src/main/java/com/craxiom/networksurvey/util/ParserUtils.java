@@ -464,64 +464,6 @@ public class ParserUtils
     }
 
     /**
-     * Logs the BLE Advertising Data in a human readable format to assist with discovering what
-     * is in the advertising data.
-     *
-     * @param scanRecord The ScanRecord object from a BLE scan result.
-     */
-    @SuppressLint("DefaultLocale")
-    public static void bluetoothAdvertisingLogging(ScanRecord scanRecord)
-    {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-        {
-            Map<Integer, byte[]> advertisingDataMap = scanRecord.getAdvertisingDataMap();
-            if (!advertisingDataMap.isEmpty())
-            {
-                StringBuilder adDataLog = new StringBuilder("BLE Advertising Data:\n");
-
-                for (Map.Entry<Integer, byte[]> entry : advertisingDataMap.entrySet())
-                {
-                    int adType = entry.getKey();
-                    byte[] adData = entry.getValue();
-
-                    // Format AD Type with known type names
-                    String adTypeName = getAdTypeName(adType);
-                    adDataLog.append(String.format("  AD Type: 0x%02X (%s)\n", adType, adTypeName));
-
-                    // Format the data as hex string
-                    if (adData != null && adData.length > 0)
-                    {
-                        StringBuilder hexString = new StringBuilder();
-                        StringBuilder asciiString = new StringBuilder();
-
-                        for (byte b : adData)
-                        {
-                            hexString.append(String.format("%02X ", b));
-                            // Add ASCII representation for printable characters
-                            if (b >= 32 && b <= 126)
-                            {
-                                asciiString.append((char) b);
-                            } else
-                            {
-                                asciiString.append(".");
-                            }
-                        }
-
-                        adDataLog.append(String.format("    Data (hex): %s\n", hexString.toString().trim()));
-                        adDataLog.append(String.format("    Data (ASCII): %s\n", asciiString));
-                        adDataLog.append(String.format("    Data length: %d bytes\n", adData.length));
-                    } else
-                    {
-                        adDataLog.append("    Data: empty or null\n");
-                    }
-                }
-
-                Timber.d(adDataLog.toString());
-            }
-        }
-    }
-
-    /**
      * Provides a human-readable name for common BLE Advertising Data Types.
      *
      * @param adType The AD Type byte value.
