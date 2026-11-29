@@ -295,6 +295,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     implementation(libs.protobuf.java.util)
+    // Gson 由 BandLockVerification / DiagJournal 直接使用；此前经 retrofit converter-gson 间接引入
+    implementation(libs.gson)
 
     implementation(libs.network.survey.messaging) {
         exclude group: 'com.google.api.grpc', module: 'proto-google-common-protos'
