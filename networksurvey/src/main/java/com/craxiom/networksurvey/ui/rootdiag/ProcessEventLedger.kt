@@ -20,6 +20,7 @@ internal class ProcessEventLedger {
     private val access = linkedMapOf<String, Access>()
     private val nas = linkedMapOf<String, NasProc>()
     private var prach: Prach? = null
+    private var recovery: Recovery? = null
     private val calls = linkedMapOf<String, CallProc>()
     private var imsReg: ImsReg? = null
     private var lastNasKey = ""
@@ -33,6 +34,7 @@ internal class ProcessEventLedger {
         access.clear()
         nas.clear()
         prach = null
+        recovery = null
         calls.clear()
         imsReg = null
         lastNasKey = ""
@@ -49,6 +51,7 @@ internal class ProcessEventLedger {
             "rrc" -> {
                 out += handover(data, messageId, timeMs)
                 out += access(data, messageId, timeMs)
+                out += recovery(data, messageId, timeMs)
                 nestedNas(data)?.let { out += nas(it, messageId, timeMs) }
             }
             "nas" -> out += nas(data, messageId, timeMs)
@@ -65,6 +68,7 @@ internal class ProcessEventLedger {
         nas.entries.removeAll { (_, proc) -> !proc.followComplete && now - proc.openedAt > NAS_WINDOW }
         nas.entries.removeAll { (_, proc) -> proc.followComplete && now - proc.openedAt > NAS_WINDOW }
         if (prach != null && now - prach!!.openedAt > PRACH_WINDOW) prach = null
+        if (recovery != null && !recovery!!.done && now - recovery!!.openedAt > RECOVERY_WINDOW) recovery = null
         calls.entries.removeAll { (_, proc) -> proc.ended || (!proc.established && now - proc.openedAt > CALL_SETUP_WINDOW) }
         if (imsReg != null && !imsReg!!.done && now - imsReg!!.openedAt > NAS_WINDOW) imsReg = null
     }
@@ -230,6 +234,95 @@ internal class ProcessEventLedger {
             val opened = proc ?: Access(nextProc++, rat, timeMs, messageId, "failed")
             opened.stage = "failed"
             return listOfNotNull(opened.event("access_failure", "failure", "rrc_reject", claim, ids))
+        }
+        return emptyList()
+    }
+
+    private fun recovery(data: JSONObject, messageId: Long, timeMs: Long): List<ProcessEvent> {
+        val msg = data.optString("msg")
+        val rat = data.optString("rat")
+        val dir = direction(data)
+        if (dir == "UL" && msg in REESTABLISH_REQUEST) {
+            val cause = data.optString("reestablishment_cause")
+            val opened = Recovery(nextProc++, rat, timeMs, messageId)
+            recovery = opened
+            return listOfNotNull(
+                opened.event(
+                    "rrc_reestablishment_request", "request",
+                    cause.ifBlank { "rrcReestablishmentRequest" },
+                    "reestablishment_request_is_not_rlf_cause", listOf(messageId),
+                ),
+            )
+        }
+        if (dir == "DL" && msg in REESTABLISH_RESPONSE) {
+            val current = recovery
+            if (current == null) {
+                val opened = Recovery(nextProc++, rat, timeMs, null)
+                opened.stage = "response"
+                recovery = opened
+                return listOfNotNull(
+                    opened.event(
+                        "rrc_reestablishment_in_progress", "in_progress", msg,
+                        "result_without_request", listOf(messageId),
+                    ),
+                )
+            }
+            if (current.done || current.stage != "request") return emptyList()
+            current.stage = "response"
+            current.responseId = messageId
+            return listOfNotNull(
+                current.event(
+                    "rrc_reestablishment_in_progress", "in_progress", msg,
+                    "reestablishment_response_is_not_success", listOfNotNull(current.requestId, messageId),
+                ),
+            )
+        }
+        if (dir == "UL" && msg in REESTABLISH_COMPLETE) {
+            val current = recovery
+            if (current == null) {
+                val opened = Recovery(nextProc++, rat, timeMs, null)
+                opened.stage = "complete"
+                opened.done = true
+                return listOfNotNull(
+                    opened.event(
+                        "rrc_reestablishment_success", "success", msg,
+                        "result_without_request", listOf(messageId),
+                    ),
+                )
+            }
+            if (current.done || current.stage != "response") return emptyList()
+            current.stage = "complete"
+            current.done = true
+            recovery = null
+            return listOfNotNull(
+                current.event(
+                    "rrc_reestablishment_success", "success", msg,
+                    "reestablishment_complete_is_not_rlf_cause",
+                    listOfNotNull(current.requestId, current.responseId, messageId),
+                ),
+            )
+        }
+        if (dir == "DL" && msg in REESTABLISH_REJECT) {
+            val current = recovery
+            if (current == null) {
+                val opened = Recovery(nextProc++, rat, timeMs, null)
+                opened.done = true
+                return listOfNotNull(
+                    opened.event(
+                        "rrc_reestablishment_failure", "failure", msg,
+                        "result_without_request", listOf(messageId),
+                    ),
+                )
+            }
+            if (current.done) return emptyList()
+            current.done = true
+            recovery = null
+            return listOfNotNull(
+                current.event(
+                    "rrc_reestablishment_failure", "failure", msg,
+                    "not_a_success_rate", listOfNotNull(current.requestId, messageId),
+                ),
+            )
         }
         return emptyList()
     }
@@ -583,6 +676,22 @@ internal class ProcessEventLedger {
             makeEvent(id, "prach", phase, "NR", evidence, title, claim, ids.distinct())
     }
 
+    private class Recovery(
+        val id: Int,
+        val rat: String,
+        val openedAt: Long,
+        val requestId: Long?,
+        var responseId: Long? = null,
+        var stage: String = "request",
+        var done: Boolean = false,
+        val seen: MutableSet<String> = mutableSetOf(),
+    ) {
+        fun event(title: String, phase: String, evidence: String, claim: String, ids: List<Long>): ProcessEvent? {
+            if (!seen.add(title)) return null
+            return makeEvent(id, "rlf", phase, rat, evidence, title, claim, ids.distinct())
+        }
+    }
+
     private class CallProc(
         val id: Int,
         val key: String,
@@ -622,12 +731,18 @@ internal class ProcessEventLedger {
         const val ACCESS_WINDOW = 15_000L
         const val NAS_WINDOW = 60_000L
         const val PRACH_WINDOW = 3_000L
+        const val RECOVERY_WINDOW = 15_000L
         const val CALL_SETUP_WINDOW = 180_000L
         const val NAS_DEDUPE_MS = 800L
         val MOBILITY_COMMANDS = setOf("mobilityFromNRCommand", "mobilityFromEUTRACommand")
         val RECONFIG = setOf("rrcReconfiguration", "rrcConnectionReconfiguration")
         val RECONFIG_COMPLETE = setOf("rrcReconfigurationComplete", "rrcConnectionReconfigurationComplete")
         val REESTABLISH_REQUEST = setOf("rrcReestablishmentRequest", "rrcConnectionReestablishmentRequest")
+        val REESTABLISH_RESPONSE = setOf("rrcReestablishment", "rrcConnectionReestablishment")
+        val REESTABLISH_COMPLETE = setOf("rrcReestablishmentComplete", "rrcConnectionReestablishmentComplete")
+        val REESTABLISH_REJECT = setOf(
+            "rrcReestablishmentReject", "rrcConnectionReestablishmentReject", "rrcReject", "rrcConnectionReject",
+        )
         val ACCESS_REQUEST = setOf("rrcSetupRequest", "rrcConnectionRequest", "rrcResumeRequest", "rrcResumeRequest1")
         val ACCESS_SETUP = setOf("rrcSetup", "rrcConnectionSetup", "rrcResume", "rrcConnectionResume")
         val ACCESS_COMPLETE = setOf(
@@ -642,6 +757,10 @@ internal class ProcessEventLedger {
             "prach_request" to "PRACH 请求",
             "prach_in_progress" to "PRACH 进行中",
             "prach_success" to "PRACH 成功（Msg2）",
+            "rrc_reestablishment_request" to "RRC 重建请求",
+            "rrc_reestablishment_in_progress" to "RRC 重建进行中",
+            "rrc_reestablishment_success" to "RRC 重建成功",
+            "rrc_reestablishment_failure" to "RRC 重建失败",
             "access_request" to "RRC 接入请求",
             "access_in_progress" to "RRC 接入进行中",
             "access_success" to "RRC 接入成功",

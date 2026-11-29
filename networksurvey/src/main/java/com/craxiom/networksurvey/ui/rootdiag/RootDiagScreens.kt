@@ -254,6 +254,10 @@ private fun processEventTitle(key: String): String = stringResource(when (key) {
     "prach_request" -> R.string.diag_pe_prach_request
     "prach_in_progress" -> R.string.diag_pe_prach_in_progress
     "prach_success" -> R.string.diag_pe_prach_success
+    "rrc_reestablishment_request" -> R.string.diag_pe_rrc_reestablishment_request
+    "rrc_reestablishment_in_progress" -> R.string.diag_pe_rrc_reestablishment_in_progress
+    "rrc_reestablishment_success" -> R.string.diag_pe_rrc_reestablishment_success
+    "rrc_reestablishment_failure" -> R.string.diag_pe_rrc_reestablishment_failure
     "access_request" -> R.string.diag_pe_access_request
     "access_in_progress" -> R.string.diag_pe_access_in_progress
     "access_success" -> R.string.diag_pe_access_success
@@ -305,6 +309,9 @@ private fun processNonClaim(key: String): String = stringResource(when (key) {
     "handover_success_is_one_procedure" -> R.string.diag_nc_handover_success_is_one_procedure
     "reestablishment_while_handover_open" -> R.string.diag_nc_reestablishment_while_handover_open
     "reestablishment_handover_failure" -> R.string.diag_nc_reestablishment_handover_failure
+    "reestablishment_request_is_not_rlf_cause" -> R.string.diag_nc_reestablishment_request_is_not_rlf_cause
+    "reestablishment_response_is_not_success" -> R.string.diag_nc_reestablishment_response_is_not_success
+    "reestablishment_complete_is_not_rlf_cause" -> R.string.diag_nc_reestablishment_complete_is_not_rlf_cause
     "msg2_is_not_contention_resolution" -> R.string.diag_nc_msg2_is_not_contention_resolution
     "missing_ta_is_not_prach_failure" -> R.string.diag_nc_missing_ta_is_not_prach_failure
     "setup_is_not_access_success" -> R.string.diag_nc_setup_is_not_access_success
@@ -349,13 +356,14 @@ private val DiagRecord.isWorkbenchEvent: Boolean
 private fun DiagRecord.matchesEvent(filter: EventFilter): Boolean {
     val family = data.optString("family")
     val legacy = type != "process_event"
+    val grouped = family in setOf("handover", "prach", "rrc_access", "attach", "tau", "registration", "call", "ims_register")
     return when (filter) {
         EventFilter.All -> true
         EventFilter.Handover -> family == "handover"
         EventFilter.Access -> family == "prach" || family == "rrc_access"
         EventFilter.Registration -> family in setOf("attach", "tau", "registration", "ims_register")
         EventFilter.Call -> family == "call"
-        EventFilter.Other -> legacy
+        EventFilter.Other -> legacy || !grouped
     }
 }
 

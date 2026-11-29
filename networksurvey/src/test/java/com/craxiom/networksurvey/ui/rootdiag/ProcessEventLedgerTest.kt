@@ -3,6 +3,7 @@ package com.craxiom.networksurvey.ui.rootdiag
 import android.app.Application
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -81,6 +82,55 @@ class ProcessEventLedgerTest {
     fun reestablishmentWithoutHandoverIsNotADropOrHandover() {
         val events = feed(rrc("rrcReestablishmentRequest", "UL-CCCH"))
         assertTrue(events.none { it.family == "handover" || it.titleKey == "call_drop" })
+    }
+
+    @Test
+    fun standaloneReestablishmentTracksRequestResponseAndCompletion() {
+        val request = feed(rrc("rrcReestablishmentRequest", "UL-CCCH") {
+            put("reestablishment_cause", "otherFailure")
+        })
+        val opened = request.single { it.family == "rlf" }
+        assertEquals("request", opened.phase)
+        assertEquals("otherFailure", opened.evidence)
+        assertEquals("reestablishment_request_is_not_rlf_cause", opened.nonClaim)
+
+        val response = feed(rrc("rrcReestablishment", "DL-CCCH"))
+        val progress = response.single { it.family == "rlf" }
+        assertEquals("in_progress", progress.phase)
+        assertEquals(opened.procId, progress.procId)
+
+        val complete = feed(rrc("rrcReestablishmentComplete", "UL-DCCH"))
+        val success = complete.single { it.family == "rlf" }
+        assertEquals("success", success.phase)
+        assertEquals(opened.procId, success.procId)
+        assertEquals(3, success.messageIds.size)
+    }
+
+    @Test
+    fun standaloneReestablishmentRejectIsExplicitFailure() {
+        feed(rrc("rrcConnectionReestablishmentRequest", "UL-CCCH", "LTE"))
+        val reject = feed(rrc("rrcConnectionReestablishmentReject", "DL-CCCH", "LTE"))
+        val failure = reject.single { it.family == "rlf" }
+        assertEquals("failure", failure.phase)
+        assertEquals("rrcConnectionReestablishmentReject", failure.evidence)
+    }
+
+    @Test
+    fun reestablishmentTimeoutRemainsUnknownAndLateCompleteIsNotAttached() {
+        val opened = feed(rrc("rrcReestablishmentRequest", "UL-CCCH")).single { it.family == "rlf" }
+        time += 16_000
+        val late = feed(rrc("rrcReestablishmentComplete", "UL-DCCH")).single { it.family == "rlf" }
+        assertNotEquals(opened.procId, late.procId)
+        assertEquals("result_without_request", late.nonClaim)
+        assertEquals(1, late.messageIds.size)
+    }
+
+    @Test
+    fun reestablishmentResponseWithoutRequestIsLinkedButNotCalledSuccess() {
+        val response = feed(rrc("rrcReestablishment", "DL-CCCH"))
+        val progress = response.single { it.family == "rlf" }
+        assertEquals("in_progress", progress.phase)
+        assertEquals("result_without_request", progress.nonClaim)
     }
 
     @Test
