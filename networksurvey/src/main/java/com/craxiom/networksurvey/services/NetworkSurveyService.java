@@ -634,15 +634,6 @@ public class NetworkSurveyService extends Service implements
     }
 
     /**
-     * @return true if the Watchlist feature is enabled in preferences.
-     */
-    public boolean isWatchlistEnabled()
-    {
-        return PreferenceManager.getDefaultSharedPreferences(getApplicationContext())
-                .getBoolean(NetworkSurveyConstants.PROPERTY_WATCHLIST_ENABLED, NetworkSurveyConstants.DEFAULT_WATCHLIST_ENABLED);
-    }
-
-    /**
      * Registers a listener for notifications when new Bluetooth survey records are available.
      *
      * @param surveyRecordListener The survey record listener to register.
