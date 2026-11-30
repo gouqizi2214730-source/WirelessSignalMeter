@@ -1251,7 +1251,9 @@ class RootDiagViewModel internal constructor(
                 while (pending.isNotEmpty() && pending.first().id < firstVisibleMessageId) pending.removeFirst()
                 if (pending.isNotEmpty()) {
                     var detailChars = 0
-                    signalingState.value = (pending.reversed() + signalingState.value).asSequence()
+                    val chronological = signalingState.value.asReversed() + pending
+                    signalingState.value = SipRecordDedupe.apply(chronological) { it.sipIdentity() }
+                        .asReversed().asSequence()
                         .take(MAX_MESSAGES)
                         .takeWhile { record ->
                             detailChars += record.decodedTree.length +
@@ -2562,6 +2564,13 @@ class RootDiagViewModel internal constructor(
         if (pending.size == MAX_MESSAGES) pending.removeFirst()
         pending.addLast(record)
     }
+
+    private fun DiagRecord.sipIdentity() = SipRecordIdentity(
+        source = data.optString("src"),
+        key = if (type == "sip") data.optString("sip_key") else "",
+        callId = data.optString("call_id"),
+        timeMs = receivedAt,
+    )
 
     private fun collectorCommand(helper: File): String {
         // Match DiagCap's executable location so Android uses the same linker configuration.

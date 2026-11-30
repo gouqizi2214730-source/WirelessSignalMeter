@@ -4796,8 +4796,14 @@ static void uc_sip(int64_t t, int tx, const char *method, int code, const char *
    decoded_tree_private is for the live view only and is stripped at export
    time (see excludedDiagnosticKeys in RootDiagViewModel.kt), and the Call-ID
    is reduced to a 32-bit hash before it reaches any JSON. */
+static int sip_addr_known(const struct sip_sniff_addr *addr) {
+    for (int i = 0; i < (addr->v6 ? 16 : 4); i++) if (addr->b[i]) return 1;
+    return 0;
+}
+
 static void sip_apply(const char *t, int tn, int dir, int has_sdp, uint32_t h,
-                      int mtype, int hdr_status, const char *src) {
+                      int mtype, int hdr_status, const char *src,
+                      const struct sip_sniff_pkt *transport) {
     int e = 0; while (e < tn && t[e] != '\r' && t[e] != '\n') e++;
     char method[24] = "", reason[64] = "", cseqm[24] = "", rsn[96] = "", codec[32] = "", pani[32] = "";
     int code = 0, video = 0, expires = -1;
@@ -4848,6 +4854,17 @@ static void sip_apply(const char *t, int tn, int dir, int has_sdp, uint32_t h,
     struct jb j; jb_init(&j, "sip");
     jb_add(&j, ",\"src\":\"%s\",\"dir\":\"%s\",\"call_id\":\"%08x\",\"len\":%d,\"sip_key\":\"%08x\"",
            src, dir ? "UL" : "DL", h, tn, sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm));
+    if (transport) {
+        char source[INET6_ADDRSTRLEN] = "", destination[INET6_ADDRSTRLEN] = "";
+        if (sip_addr_known(&transport->src))
+            inet_ntop(transport->src.v6 ? AF_INET6 : AF_INET, transport->src.b, source, sizeof(source));
+        if (sip_addr_known(&transport->dst))
+            inet_ntop(transport->dst.v6 ? AF_INET6 : AF_INET, transport->dst.b, destination, sizeof(destination));
+        jb_add(&j, ",\"transport\":\"%s\",\"src_port\":%d,\"dst_port\":%d",
+               transport->proto == 6 ? "TCP" : "UDP", transport->sport, transport->dport);
+        if (source[0]) jb_add(&j, ",\"src_ip\":\"%s\"", source);
+        if (destination[0]) jb_add(&j, ",\"dst_ip\":\"%s\"", destination);
+    }
     if (mtype > 0) jb_add(&j, ",\"msg_type\":%d", mtype);
     if (code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", code, reason); else jb_add(&j, ",\"method\":\"%s\"", method);
     if (hdr_status && !code) jb_add(&j, ",\"hdr_status\":%d", hdr_status);
@@ -4963,7 +4980,7 @@ static void parse_ims_sip(const uint8_t *b, int n) {
     text[sl] = 0;
     int tn = sl;
     while (tn > 0 && !text[tn - 1]) tn--;
-    sip_apply(text, tn, dir, has_sdp, fnv1a(cid, cidn), mtype, status, "0x156E");
+    sip_apply(text, tn, dir, has_sdp, fnv1a(cid, cidn), mtype, status, "0x156E", NULL);
     g_diag_ims_pkts++;
 }
 /* length-prefixed (u8) string inside an IMS log; returns new pos or -1 */
@@ -5492,7 +5509,8 @@ static void pcap_publish(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
-static void pcap_sip_record(const uint8_t *raw, int len, int ul) {
+static void pcap_sip_record(const uint8_t *raw, int len, int ul,
+                            const struct sip_sniff_pkt *transport) {
     if (len <= 0 || len > 16384) return;   /* same cap as the 0x156E path */
     char text[16385];
     memcpy(text, raw, (size_t)len);
@@ -5512,14 +5530,14 @@ static void pcap_sip_record(const uint8_t *raw, int len, int ul) {
     for (int i = 0; i + 3 < len; i++)
         if (text[i] == 'm' && text[i + 1] == '=' && (text[i + 2] == 'a' || text[i + 2] == 'v')) { has_sdp = 1; break; }
     pthread_mutex_lock(&g_mu);
-    sip_apply(text, len, ul ? 1 : 0, has_sdp, h, 0, 0, "pcap");
+    sip_apply(text, len, ul ? 1 : 0, has_sdp, h, 0, 0, "pcap", transport);
     pthread_mutex_unlock(&g_mu);
     l_pcap.sip++;
 }
 
 static void pcap_tcp_cb(const char *text, int len, int ul, void *ctx) {
-    (void)ctx;
-    pcap_sip_record((const uint8_t *)text, len, ul);
+    pcap_sip_record((const uint8_t *)text, len, ul,
+                    (const struct sip_sniff_pkt *)ctx);
 }
 
 /* Final next-header of an IPv6 packet, following extension headers (0/43/60/
@@ -5553,19 +5571,22 @@ static int pcap_ipv6_l4(const uint8_t *p, int n, int *nh_out) {
    request/status line (UDP) or the connection adopts on its first segment
    (TCP, see sip_tcp_feed). */
 static void pcap_sip_handle(struct sip_sniff_pkt *p, int trusted, int ul) {
+    /* sip_tcp_feed selects its per-direction stream slot from p->ul. Keep the
+       AF_PACKET direction on the parsed packet before handing off TCP data. */
+    p->ul = ul ? 1 : 0;
     int hit = sip_sniff_port_hit(p);
     if (p->proto == 17) {
         l_pcap.udp++;
         pcap_port_note(p->dport);
         if (hit) {
             l_pcap.pkts++;
-            pcap_sip_record(p->payload, p->payload_len, ul);
+            pcap_sip_record(p->payload, p->payload_len, ul, p);
         } else if (sip_sniff_is_sip((const char *)p->payload, p->payload_len)) {
             /* The P-CSCF port is network-assigned; accept any plaintext
                datagram whose first line is a SIP request/status line. */
             l_pcap.sip_offport++;
             l_pcap.pkts++;
-            pcap_sip_record(p->payload, p->payload_len, ul);
+            pcap_sip_record(p->payload, p->payload_len, ul, p);
         }
     } else {
         l_pcap.tcp++;
@@ -5578,7 +5599,7 @@ static void pcap_sip_handle(struct sip_sniff_pkt *p, int trusted, int ul) {
            adopted SIP stream. Untrusted traffic must look like SIP up front. */
         if (!hit && !looks_sip && !trusted) return;
         l_pcap.pkts++;
-        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, p, trusted || hit, pcap_tcp_cb, NULL, mono_ms());
+        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, p, trusted || hit, pcap_tcp_cb, p, mono_ms());
     }
 }
 
@@ -5600,10 +5621,24 @@ static void pcap_handle_esp(const uint8_t *pkt, int esp_off, int ip_total, int v
         /* The inner packet hides the addresses; the port pair alone keys the
            flow table, which is enough for the single signalling connection. */
         if (!sip_sniff_tcp(inner, inner_len, &p)) return;
-        if (v6) p.src.v6 = p.dst.v6 = 1;
+        if (v6) {
+            p.src.v6 = p.dst.v6 = 1;
+            memcpy(p.src.b, pkt + 8, 16);
+            memcpy(p.dst.b, pkt + 24, 16);
+        } else {
+            memcpy(p.src.b, pkt + 12, 4);
+            memcpy(p.dst.b, pkt + 16, 4);
+        }
     } else {
         if (!sip_sniff_udp(inner, inner_len, &p)) return;
-        if (v6) p.src.v6 = p.dst.v6 = 1;
+        if (v6) {
+            p.src.v6 = p.dst.v6 = 1;
+            memcpy(p.src.b, pkt + 8, 16);
+            memcpy(p.dst.b, pkt + 24, 16);
+        } else {
+            memcpy(p.src.b, pkt + 12, 4);
+            memcpy(p.dst.b, pkt + 16, 4);
+        }
     }
     p.ul = ul;   /* direction comes from the outer ESP packet, not the inner one */
     pcap_sip_handle(&p, 1, ul);

@@ -34,6 +34,26 @@ internal sealed interface SipRecordDecision {
 internal object SipRecordDedupe {
     const val WINDOW_MS = 3_000L
 
+    fun <T> apply(
+        records: List<T>,
+        identity: (T) -> SipRecordIdentity,
+    ): List<T> {
+        val out = ArrayList<T>(records.size)
+        for (record in records) {
+            val incoming = identity(record)
+            val identities = out.map(identity)
+            when (val decision = decide(identities, incoming)) {
+                SipRecordDecision.Append -> out.add(record)
+                SipRecordDecision.Drop -> Unit
+                is SipRecordDecision.Replace -> {
+                    out[decision.indices.first()] = record
+                    for (index in decision.indices.drop(1).sortedDescending()) out.removeAt(index)
+                }
+            }
+        }
+        return out
+    }
+
     fun decide(
         existing: List<SipRecordIdentity>,
         incoming: SipRecordIdentity,

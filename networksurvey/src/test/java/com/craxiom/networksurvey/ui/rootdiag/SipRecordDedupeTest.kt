@@ -10,6 +10,8 @@ import org.junit.Test
  */
 class SipRecordDedupeTest {
 
+    private data class Row(val name: String, val identity: SipRecordIdentity)
+
     private fun id(src: String, key: String, t: Long = 1_000L, call: String = "") =
         SipRecordIdentity(src, key, call, t)
 
@@ -90,5 +92,44 @@ class SipRecordDedupeTest {
         val existing = listOf(id("pcap", "a1b2", 1_000), id("status", "", 1_010))
         // A second capture of the same message must not remove unrelated rows.
         assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("pcap", "a1b2", 1_020)))
+    }
+
+    @Test
+    fun sequenceKeepsFullCaptureWhenSummaryArrivesFirst() {
+        val records = listOf(
+            Row("status", id("status", "", 900)),
+            Row("summary", id("logcat", "a1b2", 1_000)),
+            Row("capture", id("pcap", "a1b2", 1_020)),
+            Row("event", id("event", "", 1_030)),
+        )
+        assertEquals(
+            listOf("status", "capture", "event"),
+            SipRecordDedupe.apply(records) { it.identity }.map { it.name },
+        )
+    }
+
+    @Test
+    fun sequenceDropsLateSummaryAcrossPublishBatches() {
+        val records = listOf(
+            Row("capture", id("pcap", "a1b2", 1_000)),
+            Row("summary", id("logcat", "a1b2", 1_020)),
+        )
+        assertEquals(
+            listOf("capture"),
+            SipRecordDedupe.apply(records) { it.identity }.map { it.name },
+        )
+    }
+
+    @Test
+    fun sequenceRemovesEveryMatchingSummary() {
+        val records = listOf(
+            Row("summary-1", id("logcat", "a1b2", 990)),
+            Row("summary-2", id("logcat", "a1b2", 1_010)),
+            Row("capture", id("pcap", "a1b2", 1_020)),
+        )
+        assertEquals(
+            listOf("capture"),
+            SipRecordDedupe.apply(records) { it.identity }.map { it.name },
+        )
     }
 }

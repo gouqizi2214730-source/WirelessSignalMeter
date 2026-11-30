@@ -1014,7 +1014,64 @@ private val messageMetadataKeys = packetHeaderKeys.toSet() + setOf(
     "mcc", "mnc", "mnc_digits",
 )
 
-private fun DiagRecord.packetHeader(): String = buildList {
+private fun DiagRecord.privateSipCallId(): String {
+    for (line in data.optString("decoded_tree_private").lineSequence()) {
+        val value = line.trim()
+        if (value.startsWith("Call-ID:", ignoreCase = true)) {
+            return value.substringAfter(':').trim()
+        }
+        if (value.startsWith("i:", ignoreCase = true)) {
+            return value.substringAfter(':').trim()
+        }
+    }
+    return ""
+}
+
+private fun JSONObject.sipCseqMethod(): String =
+    optString("method").ifBlank {
+        optString("cseq").substringAfterLast(' ').ifBlank { optString("cseq") }
+    }
+
+private fun DiagRecord.sipDetailHeader(showPrivateFields: Boolean): String = buildList {
+    add("SIP Message")
+    val status = data.optInt("status", -1)
+    val cseqNumber = data.optInt("cseq_num", -1)
+    val code = if (status >= 0) status else cseqNumber
+    if (code >= 0) add("Code: $code")
+    data.optString("transport").takeIf(String::isNotBlank)?.let { add("Protocol: ${it.uppercase(Locale.ROOT)}") }
+    if (status >= 0) add("Type: Response") else add("Type: Request")
+    add(
+        "Direction: " + when (direction) {
+            "UL" -> "UE To Network"
+            "DL" -> "Network To UE"
+            else -> direction.ifBlank { "-" }
+        },
+    )
+    data.optString("src_ip").takeIf(String::isNotBlank)?.let { add("Source: $it") }
+    data.optInt("src_port", -1).takeIf { it >= 0 }?.let { add("Source Port: $it") }
+    data.optString("dst_ip").takeIf(String::isNotBlank)?.let { add("Dest: $it") }
+    data.optInt("dst_port", -1).takeIf { it >= 0 }?.let { add("Dest Port: $it") }
+    val callId = if (showPrivateFields) privateSipCallId() else ""
+    val displayedCallId = callId.ifBlank {
+        data.optString("call_id").takeIf(String::isNotBlank)?.let { "#$it" } ?: "-"
+    }
+    add("Call-ID: $displayedCallId")
+    val method = data.sipCseqMethod().ifBlank { "-" }
+    val methodLabel = buildString {
+        append("IMS_SIP_")
+        append(method)
+        if (status >= 0) {
+            append(": ")
+            append(status)
+            data.optString("reason").takeIf(String::isNotBlank)?.let { append(" ").append(it) }
+        }
+    }
+    add("Method: $methodLabel")
+    data.optInt("len", -1).takeIf { it >= 0 }?.let { add("Length: $it B") }
+}.joinToString("\n")
+
+private fun DiagRecord.packetHeader(showPrivateFields: Boolean): String =
+    if (type == "sip") sipDetailHeader(showPrivateFields) else buildList {
     val rat = data.optString("rat")
     val measurementReport = type == "rrc" && data.has("measResults")
     if (measurementReport) {
@@ -1079,7 +1136,7 @@ private fun DiagRecord.packetHeader(): String = buildList {
             }
         }
     }
-}.joinToString("\n")
+    }.joinToString("\n")
 
 @Composable
 private fun ProcessEventSummary(record: DiagRecord, linked: List<DiagRecord>, missing: Int,
@@ -1137,7 +1194,7 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
     val estimate = stringResource(R.string.diag_estimate)
     val nasProtected = stringResource(R.string.diag_nas_protected)
     val report = record.data.optJSONObject("measResults")
-    val header = remember(record) { record.packetHeader() }
+    val header = remember(record, showPrivateFields) { record.packetHeader(showPrivateFields) }
     val body = remember(
         record, masked, unknownPaging, noFields, extension, partial, nasProtected, showPrivateFields,
     ) {
@@ -1147,14 +1204,19 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
         if (record.type == "rrc" && record.data.has("measResults")) {
             return@remember record.messageTree(masked, unknownPaging, noFields, extension, partial, showPrivateFields)
         }
+        if (record.type == "sip") {
+            if (showPrivateFields) {
+                record.data.optString("decoded_tree_private").takeIf { it.isNotBlank() }?.let {
+                    return@remember it.trimEnd()
+                }
+            }
+            val tree = sipMessageTree(record.data)
+            if (tree.isNotBlank()) return@remember tree
+        }
         if (showPrivateFields) {
             record.data.optString("decoded_tree_private").takeIf { it.isNotBlank() }?.let {
                 return@remember wrapPrivateValues(it.trimEnd())
             }
-        }
-        if (record.type == "sip") {
-            val tree = sipMessageTree(record.data)
-            if (tree.isNotBlank()) return@remember tree
         }
         val selectedTree = record.selectedDecodedTree(showPrivateFields)
         if (selectedTree.isNotBlank()) {
