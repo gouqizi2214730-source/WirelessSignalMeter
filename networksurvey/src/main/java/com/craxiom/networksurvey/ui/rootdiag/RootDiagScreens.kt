@@ -204,8 +204,15 @@ internal fun DiagRecord.title(): String = data.optString("display_msg").ifBlank 
 }.ifBlank {
     data.optString("event").ifBlank {
         data.optString("method").ifBlank {
-            if (type == "sip" && data.has("status")) "SIP ${data.optInt("status")}"
-            else if (type == "rrc" && data.optString("ch") !in setOf("", "?")) data.optString("ch")
+            if (type == "sip") {
+                val status = data.optInt("status", -1)
+                val reason = data.optString("reason")
+                when {
+                    status >= 0 && reason.isNotBlank() -> "SIP $status $reason"
+                    status >= 0 -> "SIP $status"
+                    else -> recordNames[type] ?: type
+                }
+            } else if (type == "rrc" && data.optString("ch") !in setOf("", "?")) data.optString("ch")
             else recordNames[type] ?: type
         }
     }
@@ -218,7 +225,9 @@ internal fun DiagRecord.title(): String = data.optString("display_msg").ifBlank 
  */
 internal fun DiagRecord.rawStream(): String? {
     rawPdu?.let { return it.hex() }
-    if (type == "sip" && source == "0x156E") {
+    /* Every SIP source keeps its text in decoded_tree_private: 0x156E carries
+       the modem text and the pcap record carries the packet text. */
+    if (type == "sip") {
         return data.optString("decoded_tree_private").takeIf(String::isNotBlank)
     }
     return null
@@ -458,6 +467,21 @@ private fun DiagRecord.signalingInfo(protocol: String): String {
         return@buildList
     }
     val rat = data.optString("rat")
+    /* SIP: CSeq ties a response to its request transaction, the length marks a
+       captured datagram, and the source says which pipeline produced the row. */
+    if (type == "sip") {
+        val parts = mutableListOf<String>()
+        data.optString("cseq").takeIf { it.isNotBlank() }?.let { parts.add("CSeq $it") }
+        data.optInt("len", -1).takeIf { it > 0 }?.let { parts.add("$it B") }
+        when (val src = data.optString("src")) {
+            "pcap" -> parts.add("抓包")
+            "logcat" -> parts.add("logcat")
+            "0x156E" -> parts.add("0x156E")
+            else -> if (src.isNotBlank()) parts.add(src)
+        }
+        add(parts.joinToString(" · "))
+        return@buildList
+    }
     /* MeasConfig events carry the trigger parameters rather than a message. */
     if (type == "event" && data.optString("event") == "meas_config") {
         fun number(key: String) = data.optDouble(key, Double.NaN).takeIf { it.isFinite() }

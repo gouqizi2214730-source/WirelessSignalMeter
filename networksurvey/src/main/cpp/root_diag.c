@@ -5605,6 +5605,7 @@ static void pcap_handle_esp(const uint8_t *pkt, int esp_off, int ip_total, int v
         if (!sip_sniff_udp(inner, inner_len, &p)) return;
         if (v6) p.src.v6 = p.dst.v6 = 1;
     }
+    p.ul = ul;   /* direction comes from the outer ESP packet, not the inner one */
     pcap_sip_handle(&p, 1, ul);
 }
 
@@ -5623,6 +5624,7 @@ static void pcap_handle(const uint8_t *pkt, int n, int ul) {
         if (pkt[9] == 50) { l_pcap.esp4++; pcap_handle_esp(pkt, ihl, total, 0, ul); return; }
         struct sip_sniff_pkt p;
         if (!sip_sniff_ipv4(pkt, n, &p)) return;
+        p.ul = ul;
         pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
     } else {
         l_pcap.ip6++;
@@ -5634,6 +5636,7 @@ static void pcap_handle(const uint8_t *pkt, int n, int ul) {
         if (nh == 50) { l_pcap.esp6++; pcap_handle_esp(pkt, off, total, 1, ul); return; }
         struct sip_sniff_pkt p;
         if (!sip_sniff_ipv6(pkt, n, &p)) return;
+        p.ul = ul;
         pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
     }
 }
