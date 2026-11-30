@@ -4846,7 +4846,8 @@ static void sip_apply(const char *t, int tn, int dir, int has_sdp, uint32_t h,
     }
     if (has_sdp || strstr(t, "application/sdp")) sdp_codec(t, tn, codec, sizeof(codec), &video);
     struct jb j; jb_init(&j, "sip");
-    jb_add(&j, ",\"src\":\"%s\",\"dir\":\"%s\",\"call_id\":\"%08x\",\"len\":%d", src, dir ? "UL" : "DL", h, tn);
+    jb_add(&j, ",\"src\":\"%s\",\"dir\":\"%s\",\"call_id\":\"%08x\",\"len\":%d,\"sip_key\":\"%08x\"",
+           src, dir ? "UL" : "DL", h, tn, sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm));
     if (mtype > 0) jb_add(&j, ",\"msg_type\":%d", mtype);
     if (code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", code, reason); else jb_add(&j, ",\"method\":\"%s\"", method);
     if (hdr_status && !code) jb_add(&j, ",\"hdr_status\":%d", hdr_status);
@@ -5231,7 +5232,8 @@ static void apply_lc_event(const struct lc_event *e) {
         uint32_t key = sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m);
         if (!sip_dup_has(&g_sip_dup, key, e->call_hash, msg_t, 3000)) {
             struct jb j; jb_init(&j, "sip");
-            jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\"", e->tx ? "UL" : "DL");
+            jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\",\"sip_key\":\"%08x\"",
+                   e->tx ? "UL" : "DL", sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m));
             if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
             else jb_add(&j, ",\"method\":\"%s\"", e->method);
             if (e->cseq >= 0) jb_add(&j, ",\"cseq\":\"%ld %s\"", e->cseq, e->cseq_m);

@@ -631,6 +631,28 @@ class RootDiagViewModel internal constructor(
                 if (samples.size == MAX_NEIGHBOR_SAMPLES_PER_CODE) samples.removeFirst()
                 samples.addLast(value)
             }
+            "sip" -> {
+                /* The same message can arrive as a Samsung logcat summary first
+                   and as the full captured record a few milliseconds later.
+                   Keep one row: the full record replaces the summary, and a
+                   summary that lands after the full record is dropped. */
+                val incoming = SipRecordIdentity(value.optString("src"), value.optString("sip_key"))
+                val identities = diagnosticRecords.map { SipRecordIdentity(it.optString("src"), it.optString("sip_key")) }
+                when (val action = SipRecordDedupe.action(identities, incoming)) {
+                    SipRecordDedupe.DROP -> Unit
+                    SipRecordDedupe.APPEND -> {
+                        if (diagnosticRecords.size == MAX_DIAGNOSTIC_MESSAGES) diagnosticRecords.removeFirst()
+                        diagnosticRecords.addLast(value)
+                    }
+                    else -> {
+                        val replaced = diagnosticRecords.toMutableList()
+                        replaced[action] = value
+                        diagnosticRecords.clear()
+                        diagnosticRecords.addAll(replaced)
+                    }
+                }
+                DiagJournal.append(app, redactDiagnostic(value))
+            }
             "ims_provider", in signalingTypes -> {
                 val redacted = redactDiagnostic(value)
                 if (diagnosticRecords.size == MAX_DIAGNOSTIC_MESSAGES) diagnosticRecords.removeFirst()
