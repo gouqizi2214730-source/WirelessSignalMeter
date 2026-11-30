@@ -5482,7 +5482,7 @@ static void *logcat_thread(void *arg) {
    line, because operators pick the P-CSCF port from the network. */
 struct pcap_port_stat { int port; unsigned long n; };
 struct pcap_snapshot {
-    unsigned long pkts, sip, ip, ip4, ip6, udp, tcp, esp4, esp6, sip_offport;
+    unsigned long pkts, sip, ip, ip4, ip6, udp, tcp, esp, esp4, esp6, esp_null, sip_offport;
     struct pcap_port_stat ports[8];
 };
 static int g_pcap_started;
@@ -5544,24 +5544,83 @@ static void pcap_tcp_cb(const char *text, int len, int ul, void *ctx) {
 /* Final next-header of an IPv6 packet, following extension headers (0/43/60/
    51) so an ESP-protected IMS bearer is visible by next header 50 wherever the
    ESP header sits. Returns -1 when the chain cannot be walked. */
-static int pcap_ipv6_next_header(const uint8_t *p, int n) {
+/* Returns the IPv6 L4 offset and protocol number, walking the extension-header
+   chain (0/43/60, AH 51); fragments are rejected. -1 when the chain is broken. */
+static int pcap_ipv6_l4(const uint8_t *p, int n, int *nh_out) {
     if (n < 40) return -1;
     int nh = p[6];
-    const uint8_t *cur = p + 40;
+    int off = 40;
     int rem = n - 40;
     for (int hops = 0; hops < 8; hops++) {
-        if (nh == 6 || nh == 17 || nh == 50) return nh;
-        if (rem < 8) return -1;
+        if (nh == 6 || nh == 17 || nh == 50) break;
+        if (nh == 44 || rem < 8) return -1;
         int hlen;
-        if (nh == 0 || nh == 43 || nh == 60) hlen = (cur[1] + 1) * 8;
-        else if (nh == 51) hlen = (cur[1] + 2) * 4;
+        if (nh == 0 || nh == 43 || nh == 60) hlen = (p[off + 1] + 1) * 8;
+        else if (nh == 51) hlen = (p[off + 1] + 2) * 4;
         else return -1;
         if (hlen < 8 || hlen > rem) return -1;
-        nh = cur[0];
-        cur += hlen;
+        nh = p[off];
+        off += hlen;
         rem -= hlen;
     }
-    return nh;
+    *nh_out = nh;
+    return off;
+}
+
+/* One IMS signalling datagram/segment. UDP is a whole message; TCP goes to the
+   reassembler. Off-port traffic is accepted when the first line is a SIP
+   request/status line (UDP) or the connection adopts on its first segment
+   (TCP, see sip_tcp_feed). */
+static void pcap_sip_handle(struct sip_sniff_pkt *p, int trusted, int ul) {
+    int hit = sip_sniff_port_hit(p);
+    if (p->proto == 17) {
+        l_pcap.udp++;
+        pcap_port_note(p->dport);
+        if (hit) {
+            l_pcap.pkts++;
+            pcap_sip_record(p->payload, p->payload_len, ul);
+        } else if (sip_sniff_is_sip((const char *)p->payload, p->payload_len)) {
+            /* The P-CSCF port is network-assigned; accept any plaintext
+               datagram whose first line is a SIP request/status line. */
+            l_pcap.sip_offport++;
+            l_pcap.pkts++;
+            pcap_sip_record(p->payload, p->payload_len, ul);
+        }
+    } else {
+        l_pcap.tcp++;
+        pcap_port_note(p->dport);
+        int looks_sip = p->payload_len >= 8 &&
+                        sip_sniff_is_sip((const char *)p->payload, p->payload_len > 128 ? 128 : p->payload_len);
+        if (!hit && !looks_sip) return;
+        l_pcap.pkts++;
+        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, p, trusted, pcap_tcp_cb, NULL, mono_ms());
+    }
+}
+
+/* ESP with NULL encryption: the inner TCP/UDP header and the SIP payload are
+   in clear behind the 8-byte ESP header (this is the SM-S9370 / China Telecom
+   signalling bearer; tcpdump shows plaintext SIP there with port-s=5062). A
+   real cipher leaves garbage where the TCP header would be, so sip_sniff_tcp
+   fails and nothing is emitted. */
+static void pcap_handle_esp(const uint8_t *pkt, int esp_off, int ip_total, int v6, int ul) {
+    int esp_len = ip_total - esp_off;
+    const uint8_t *inner;
+    int inner_len, nh;
+    l_pcap.esp++;
+    if (!sip_sniff_esp_null(pkt + esp_off, esp_len, &inner, &inner_len, &nh)) return;
+    l_pcap.esp_null++;
+    struct sip_sniff_pkt p;
+    memset(&p, 0, sizeof(p));
+    if (nh == 6) {
+        /* The inner packet hides the addresses; the port pair alone keys the
+           flow table, which is enough for the single signalling connection. */
+        if (!sip_sniff_tcp(inner, inner_len, &p)) return;
+        if (v6) p.src.v6 = p.dst.v6 = 1;
+    } else {
+        if (!sip_sniff_udp(inner, inner_len, &p)) return;
+        if (v6) p.src.v6 = p.dst.v6 = 1;
+    }
+    pcap_sip_handle(&p, 1, ul);
 }
 
 static void pcap_handle(const uint8_t *pkt, int n, int ul) {
@@ -5571,39 +5630,26 @@ static void pcap_handle(const uint8_t *pkt, int n, int ul) {
     l_pcap.ip++;
     if (ver == 4) {
         l_pcap.ip4++;
-        if (pkt[9] == 50) { l_pcap.esp4++; return; }   /* IPSec: ports invisible */
+        int ihl = (pkt[0] & 15) * 4;
+        int total = (pkt[2] << 8) | pkt[3];
+        if (ihl < 20 || total < ihl || total > n) return;
+        int frag = ((pkt[6] & 0x1f) << 8) | pkt[7];
+        if (frag & 0x1fff) return;
+        if (pkt[9] == 50) { l_pcap.esp4++; pcap_handle_esp(pkt, ihl, total, 0, ul); return; }
+        struct sip_sniff_pkt p;
+        if (!sip_sniff_ipv4(pkt, n, &p)) return;
+        pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
     } else {
         l_pcap.ip6++;
-        int nh = pcap_ipv6_next_header(pkt, n);
-        if (nh == 50) { l_pcap.esp6++; return; }
-    }
-    struct sip_sniff_pkt p;
-    int ok = ver == 6 ? sip_sniff_ipv6(pkt, n, &p) : sip_sniff_ipv4(pkt, n, &p);
-    if (!ok) return;
-    p.ul = ul;
-    int hit = sip_sniff_port_hit(&p);
-    if (p.proto == 17) {
-        l_pcap.udp++;
-        pcap_port_note(p.dport);
-        if (hit) {
-            l_pcap.pkts++;
-            pcap_sip_record(p.payload, p.payload_len, ul);
-        } else if (sip_sniff_is_sip((const char *)p.payload, p.payload_len)) {
-            /* The P-CSCF port is network-assigned; accept any plaintext
-               datagram whose first line is a SIP request/status line. */
-            l_pcap.sip_offport++;
-            l_pcap.pkts++;
-            pcap_sip_record(p.payload, p.payload_len, ul);
-        }
-    } else {
-        l_pcap.tcp++;
-        pcap_port_note(p.dport);
-        /* Non-port SIP over TCP would need the flow to be adopted after its
-           first segment; telephony IMS uses UDP, so port 5060 is the only
-           reassembly entry point for now. */
-        if (!hit) return;
-        l_pcap.pkts++;
-        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, &p, pcap_tcp_cb, NULL, mono_ms());
+        int total = 40 + ((pkt[4] << 8) | pkt[5]);
+        if (total > n) total = n;
+        int nh = 0;
+        int off = pcap_ipv6_l4(pkt, total, &nh);
+        if (off < 0) return;
+        if (nh == 50) { l_pcap.esp6++; pcap_handle_esp(pkt, off, total, 1, ul); return; }
+        struct sip_sniff_pkt p;
+        if (!sip_sniff_ipv6(pkt, n, &p)) return;
+        pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
     }
 }
 
@@ -6420,10 +6466,12 @@ static void emit_status_locked(const char *state, int rc) {
            g_dq_lo.stats.epoch_dropped + g_latest.epoch_dropped, g_latest.superseded);
     jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d,"
                "\"pcap_pkts\":%lu,\"pcap_sip\":%lu,\"pcap_ip_pkts\":%lu,\"pcap_ip4\":%lu,\"pcap_ip6\":%lu,"
-               "\"pcap_udp\":%lu,\"pcap_tcp\":%lu,\"pcap_esp4\":%lu,\"pcap_esp6\":%lu,\"pcap_sip_offport\":%lu",
+               "\"pcap_udp\":%lu,\"pcap_tcp\":%lu,\"pcap_esp\":%lu,\"pcap_esp4\":%lu,\"pcap_esp6\":%lu,"
+               "\"pcap_esp_null\":%lu,\"pcap_sip_offport\":%lu",
            g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts,
            g_pcap_snap.pkts, g_pcap_snap.sip, g_pcap_snap.ip, g_pcap_snap.ip4, g_pcap_snap.ip6,
-           g_pcap_snap.udp, g_pcap_snap.tcp, g_pcap_snap.esp4, g_pcap_snap.esp6, g_pcap_snap.sip_offport);
+           g_pcap_snap.udp, g_pcap_snap.tcp, g_pcap_snap.esp, g_pcap_snap.esp4, g_pcap_snap.esp6,
+           g_pcap_snap.esp_null, g_pcap_snap.sip_offport);
     if (g_pcap_snap.ip) {
         char ports[200];
         int pn = 0;

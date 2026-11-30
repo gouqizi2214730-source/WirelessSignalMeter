@@ -101,6 +101,31 @@ static int sip_sniff_is_sip(const char *p, int n) {
     return 0;
 }
 
+/* Transport-layer parsing shared by the IP paths and by the ESP NULL path. */
+static int sip_sniff_udp(const uint8_t *l4, int l4n, struct sip_sniff_pkt *o) {
+    if (!l4 || l4n < 8) return 0;
+    o->proto = 17;
+    o->sport = (l4[0] << 8) | l4[1];
+    o->dport = (l4[2] << 8) | l4[3];
+    int ulen = (l4[4] << 8) | l4[5];
+    if (ulen < 8 || ulen > l4n) ulen = l4n;
+    o->payload = l4 + 8;
+    o->payload_len = ulen - 8;
+    return 1;
+}
+
+static int sip_sniff_tcp(const uint8_t *l4, int l4n, struct sip_sniff_pkt *o) {
+    if (!l4 || l4n < 20) return 0;
+    int off = (l4[12] >> 4) * 4;
+    if (off < 20 || off > l4n) return 0;
+    o->proto = 6;
+    o->sport = (l4[0] << 8) | l4[1];
+    o->dport = (l4[2] << 8) | l4[3];
+    o->payload = l4 + off;
+    o->payload_len = l4n - off;
+    return 1;
+}
+
 /* AF_PACKET SOCK_DGRAM delivers a bare IP packet (no link-layer header). */
 static int sip_sniff_ipv4(const uint8_t *p, int n, struct sip_sniff_pkt *o) {
     if (!p || n < 20 || (p[0] >> 4) != 4) return 0;
@@ -113,29 +138,9 @@ static int sip_sniff_ipv4(const uint8_t *p, int n, struct sip_sniff_pkt *o) {
     int proto = p[9];
     if (proto != 6 && proto != 17) return 0;
     memset(o, 0, sizeof(*o));
-    o->proto = proto;
     memcpy(o->src.b, p + 12, 4);
     memcpy(o->dst.b, p + 16, 4);
-    const uint8_t *l4 = p + ihl;
-    int l4n = total - ihl;
-    if (proto == 17) {
-        if (l4n < 8) return 0;
-        o->sport = (l4[0] << 8) | l4[1];
-        o->dport = (l4[2] << 8) | l4[3];
-        int ulen = (l4[4] << 8) | l4[5];
-        if (ulen < 8 || ulen > l4n) ulen = l4n;
-        o->payload = l4 + 8;
-        o->payload_len = ulen - 8;
-    } else {
-        if (l4n < 20) return 0;
-        int off = (l4[12] >> 4) * 4;
-        if (off < 20 || off > l4n) return 0;
-        o->sport = (l4[0] << 8) | l4[1];
-        o->dport = (l4[2] << 8) | l4[3];
-        o->payload = l4 + off;
-        o->payload_len = l4n - off;
-    }
-    return 1;
+    return proto == 17 ? sip_sniff_udp(p + ihl, total - ihl, o) : sip_sniff_tcp(p + ihl, total - ihl, o);
 }
 
 static int sip_sniff_ipv6(const uint8_t *p, int n, struct sip_sniff_pkt *o) {
@@ -166,41 +171,51 @@ static int sip_sniff_ipv6(const uint8_t *p, int n, struct sip_sniff_pkt *o) {
     }
     if (nh != 6 && nh != 17) return 0;
     memset(o, 0, sizeof(*o));
-    o->proto = nh;
     o->src.v6 = o->dst.v6 = 1;
     memcpy(o->src.b, p + 8, 16);
     memcpy(o->dst.b, p + 24, 16);
-    if (nh == 17) {
-        if (rem < 8) return 0;
-        o->sport = (cur[0] << 8) | cur[1];
-        o->dport = (cur[2] << 8) | cur[3];
-        int ulen = (cur[4] << 8) | cur[5];
-        if (ulen < 8 || ulen > rem) ulen = rem;
-        o->payload = cur + 8;
-        o->payload_len = ulen - 8;
-    } else {
-        if (rem < 20) return 0;
-        int off = (cur[12] >> 4) * 4;
-        if (off < 20 || off > rem) return 0;
-        o->sport = (cur[0] << 8) | cur[1];
-        o->dport = (cur[2] << 8) | cur[3];
-        o->payload = cur + off;
-        o->payload_len = rem - off;
-    }
+    return nh == 17 ? sip_sniff_udp(cur, rem, o) : sip_sniff_tcp(cur, rem, o);
+}
+
+/* ESP (RFC 4303) with NULL encryption (RFC 2410), the IMS signalling bearer
+   configuration on this network: SPI (4) + sequence (4), no IV, then the inner
+   packet in clear, then 0..255 bytes of padding, the pad length and the
+   next-header byte. Returns 1 with the inner transport header when the tail is
+   consistent and next-header is TCP/UDP; 0 for a real cipher or a broken tail.
+   esp points at the SPI and esp_len runs to the end of the IP payload. */
+static int sip_sniff_esp_null(const uint8_t *esp, int esp_len,
+                              const uint8_t **inner, int *inner_len, int *nh) {
+    if (!esp || esp_len < 10) return 0;
+    int body = esp_len - 8;                 /* past SPI + sequence */
+    if (body < 2) return 0;
+    int pad = esp[8 + body - 2];
+    int inner_n = body - 2 - pad;
+    int next = esp[8 + body - 1];
+    if (inner_n < 8 || (next != 6 && next != 17)) return 0;
+    *inner = esp + 8;
+    *inner_len = inner_n;
+    *nh = next;
     return 1;
 }
 
 /* Both endpoints on port 5060 is the norm (UE and P-CSCF); a single side is
- * enough and also covers operator pickups that use a dynamic source port. */
+ * enough. The ESP inner header on this network uses port-s=5062 / port-c=5063,
+ * so the IMS signalling range is accepted too. */
 static int sip_sniff_port_hit(const struct sip_sniff_pkt *p) {
-    return p->sport == SIP_SNIFF_PORT || p->dport == SIP_SNIFF_PORT;
+    if (p->sport == SIP_SNIFF_PORT || p->dport == SIP_SNIFF_PORT) return 1;
+    if (p->sport >= 5062 && p->sport <= 5063) return 1;
+    if (p->dport >= 5062 && p->dport <= 5063) return 1;
+    return 0;
 }
 
 typedef void (*sip_sniff_cb)(const char *text, int len, int ul, void *ctx);
 
-/* Per-direction reassembly buffer of one TCP connection. */
+/* Per-direction reassembly buffer of one TCP connection. sip_ok marks a
+   connection adopted by the first-line check (used when the IMS port is not
+   5060, e.g. operators that assign 5062/5063). */
 struct sip_tcp_flow {
     int used;
+    int sip_ok;
     struct sip_sniff_addr a[2];
     int port[2];
     int len[2];
@@ -265,7 +280,7 @@ static void sip_tcp_drain(struct sip_tcp_flow *f, int slot, sip_sniff_cb cb, voi
 }
 
 static void sip_tcp_feed(struct sip_tcp_flow *flows, int nflows, const struct sip_sniff_pkt *p,
-                         sip_sniff_cb cb, void *ctx, int64_t now) {
+                         int trusted, sip_sniff_cb cb, void *ctx, int64_t now) {
     struct sip_tcp_flow *f = NULL;
     for (int i = 0; i < nflows; i++) {
         struct sip_tcp_flow *c = &flows[i];
@@ -275,7 +290,12 @@ static void sip_tcp_feed(struct sip_tcp_flow *flows, int nflows, const struct si
         if (sip_sniff_addr_eq(&c->a[0], &p->dst) && c->port[0] == p->dport &&
             sip_sniff_addr_eq(&c->a[1], &p->src) && c->port[1] == p->sport) { f = c; break; }
     }
+    /* A connection off the known IMS ports is adopted only when its first data
+       begins with a SIP request/status line; once adopted it is trusted. */
+    int looks_sip = p->payload_len >= 8 && sip_sniff_is_sip((const char *)p->payload,
+                                                            p->payload_len > 128 ? 128 : p->payload_len);
     if (!f) {
+        if (!trusted && !looks_sip) return;
         for (int i = 0; i < nflows; i++) if (!flows[i].used) { f = &flows[i]; break; }
         if (!f) {
             f = &flows[0];
@@ -287,8 +307,12 @@ static void sip_tcp_feed(struct sip_tcp_flow *flows, int nflows, const struct si
         }
         memset(f, 0, sizeof(*f));
         f->used = 1;
+        f->sip_ok = trusted || looks_sip;
         f->a[0] = p->src; f->port[0] = p->sport;
         f->a[1] = p->dst; f->port[1] = p->dport;
+    } else if (!f->sip_ok) {
+        if (!looks_sip) return;
+        f->sip_ok = 1;
     }
     int slot = p->ul ? 1 : 0;
     f->last[slot] = now;

@@ -192,10 +192,10 @@ static int test_tcp_reassembly(void) {
     int head = (int)strlen(full) - 32;
     memset(&s, 0, sizeof(s));
     p.payload = (const uint8_t *)full; p.payload_len = head;
-    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, capture, &s, 1);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 1);
     CHECK(s.count == 0);                                   /* waiting for body */
     p.payload = (const uint8_t *)full + head; p.payload_len = 32;
-    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, capture, &s, 2);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 2);
     CHECK(s.count == 1);
     CHECK(s.len[0] == total);
     CHECK(s.ul[0] == 1);
@@ -207,7 +207,7 @@ static int test_tcp_reassembly(void) {
     memset(&s, 0, sizeof(s));
     p.payload = (const uint8_t *)two; p.payload_len = (int)strlen(two);
     p.ul = 0;
-    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, capture, &s, 3);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 3);
     CHECK(s.count == 2);
     CHECK(s.ul[0] == 0);
     CHECK(!memcmp(s.text[0], "SIP/2.0 100 Trying", 18));
@@ -217,18 +217,18 @@ static int test_tcp_reassembly(void) {
     memset(&s, 0, sizeof(s));
     p.payload = (const uint8_t *)"XYZ garbage without a SIP head\r\n\r\n";
     p.payload_len = (int)strlen((const char *)p.payload);
-    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, capture, &s, 4);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 4);
     CHECK(s.count == 0);
     p.payload = (const uint8_t *)"SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
     p.payload_len = (int)strlen((const char *)p.payload);
-    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, capture, &s, 5);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 5);
     CHECK(s.count == 1);
 
     /* Content-Length with compact form. */
     const char *compact = "BYE sip:a@b SIP/2.0\r\nl: 8\r\n\r\n12345678";
     memset(&s, 0, sizeof(s));
     p.payload = (const uint8_t *)compact; p.payload_len = (int)strlen(compact);
-    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, capture, &s, 6);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 6);
     CHECK(s.count == 1);
     CHECK(s.len[0] == (int)strlen(compact));
     return 0;
@@ -248,9 +248,98 @@ static int test_tcp_flow_slots(void) {
         p.dst.b[0] = 10; p.dst.b[1] = 1; p.dst.b[2] = 0; p.dst.b[3] = 1;
         p.payload = (const uint8_t *)"SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
         p.payload_len = (int)strlen((const char *)p.payload);
-        sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, capture, &s, (int64_t)i);
+        sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, (int64_t)i);
     }
     CHECK(s.count == SIP_TCP_FLOWS + 1);
+    return 0;
+}
+
+static int test_esp_null(void) {
+    /* ESP NULL (RFC 2410) around a TCP segment that carries one SIP request:
+       SPI(4) + seq(4) + inner + padding(3) + pad-length(3) + next-header(TCP). */
+    const char *req = "INVITE sip:a@b SIP/2.0\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+    int req_len = (int)strlen(req);
+    uint8_t tcp[256];
+    memset(tcp, 0, sizeof(tcp));
+    tcp[0] = 0x13; tcp[1] = 0xC6;      /* sport 5062 */
+    tcp[2] = 0x13; tcp[3] = 0xC7;      /* dport 5063 */
+    tcp[12] = 0x50;                    /* data offset 5 words */
+    memcpy(tcp + 20, req, (size_t)req_len);
+    int tcp_len = 20 + req_len;
+
+    uint8_t esp[512];
+    memset(esp, 0, sizeof(esp));
+    esp[3] = 0xAA;                     /* SPI */
+    esp[7] = 0x01;                     /* sequence */
+    memcpy(esp + 8, tcp, (size_t)tcp_len);
+    int pad = 3;
+    int esp_len = 8 + tcp_len + pad + 2;
+    esp[8 + tcp_len + pad] = (uint8_t)pad;
+    esp[8 + tcp_len + pad + 1] = 6;    /* next header = TCP */
+
+    const uint8_t *inner = NULL;
+    int inner_len = 0, nh = 0;
+    CHECK(sip_sniff_esp_null(esp, esp_len, &inner, &inner_len, &nh));
+    CHECK(nh == 6);
+    CHECK(inner_len == tcp_len);
+
+    struct sip_sniff_pkt p;
+    memset(&p, 0, sizeof(p));
+    CHECK(sip_sniff_tcp(inner, inner_len, &p));
+    CHECK(p.proto == 6);
+    CHECK(p.sport == 5062 && p.dport == 5063);
+    CHECK(p.payload_len == req_len);
+    CHECK(sip_sniff_is_sip((const char *)p.payload, p.payload_len));
+    CHECK(sip_sniff_port_hit(&p));     /* 5062/5063 are IMS signalling ports */
+
+    static struct sip_tcp_flow flows[SIP_TCP_FLOWS];
+    struct seen s;
+    memset(flows, 0, sizeof(flows));
+    memset(&s, 0, sizeof(s));
+    p.ul = 1;
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 1);
+    CHECK(s.count == 1);
+    CHECK(!memcmp(s.text[0], req, (size_t)req_len));
+
+    /* A real cipher (next header 50) or a broken pad-length is rejected. */
+    esp[8 + tcp_len + pad + 1] = 50;
+    CHECK(!sip_sniff_esp_null(esp, esp_len, &inner, &inner_len, &nh));
+    esp[8 + tcp_len + pad + 1] = 6;
+    esp[8 + tcp_len + pad] = 200;
+    CHECK(!sip_sniff_esp_null(esp, esp_len, &inner, &inner_len, &nh));
+    return 0;
+}
+
+static int test_tcp_offport_adoption(void) {
+    static struct sip_tcp_flow flows[SIP_TCP_FLOWS];
+    struct sip_sniff_pkt p;
+    struct seen s;
+    memset(flows, 0, sizeof(flows));
+    memset(&s, 0, sizeof(s));
+    memset(&p, 0, sizeof(p));
+    p.proto = 6; p.ul = 1; p.sport = 5062; p.dport = 5063;
+    p.src.b[0] = 1; p.dst.b[0] = 2;
+
+    /* First segment of a TCP connection whose port is not 5060: adoption is
+       decided by the first line, then the rest of the stream is trusted. */
+    const char *head = "INVITE sip:a@b SIP/2.0\r\nCSeq: 1 INVITE\r\n";
+    const char *tail = "Content-Length: 0\r\n\r\n";
+    p.payload = (const uint8_t *)head; p.payload_len = (int)strlen(head);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 0, capture, &s, 1);
+    CHECK(s.count == 0);
+    p.payload = (const uint8_t *)tail; p.payload_len = (int)strlen(tail);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 0, capture, &s, 2);
+    CHECK(s.count == 1);
+
+    /* A non-SIP connection on another port is never adopted. */
+    struct sip_sniff_pkt q;
+    memset(&q, 0, sizeof(q));
+    q.proto = 6; q.ul = 1; q.sport = 40000; q.dport = 80;
+    q.src.b[0] = 3; q.dst.b[0] = 4;
+    q.payload = (const uint8_t *)"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    q.payload_len = (int)strlen((const char *)q.payload);
+    sip_tcp_feed(flows, SIP_TCP_FLOWS, &q, 0, capture, &s, 3);
+    CHECK(s.count == 1);
     return 0;
 }
 
@@ -262,6 +351,8 @@ static int run_all(void) {
     if ((rc = test_ipv6_udp())) return rc;
     if ((rc = test_tcp_reassembly())) return rc;
     if ((rc = test_tcp_flow_slots())) return rc;
+    if ((rc = test_esp_null())) return rc;
+    if ((rc = test_tcp_offport_adoption())) return rc;
     return 0;
 }
 
