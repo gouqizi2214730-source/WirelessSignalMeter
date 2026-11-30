@@ -72,11 +72,13 @@ static int sip_sniff_strncasecmp(const char *a, const char *b, unsigned long n) 
 #define strlen sip_sniff_strlen
 #define strncmp sip_sniff_strncmp
 #define strncasecmp sip_sniff_strncasecmp
-#define isalnum sip_sniff_isalnum
 #else
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+/* One implementation for both builds, so the hosted CI and the freestanding
+   host runner agree and no macro leaks into <ctype.h> users. */
+static int sip_sniff_isalnum(int c) { return isalnum(c) != 0; }
 #endif
 
 #define SIP_SNIFF_PORT 5060
@@ -376,8 +378,8 @@ static void sip_export_text(const char *raw, char *out, size_t cap) {
         size_t name_len = 0;
         if (p[0] == '[' && !strncmp(p + 1, "i:", 2)) { name = p; name_len = 3; }
         else if (p[0] == '[' && !strncasecmp(p + 1, "call-id:", 8)) { name = p; name_len = 9; }
-        else if (!strncasecmp(p, "i:", 2) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 2; }
-        else if (!strncasecmp(p, "call-id:", 8) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 8; }
+        else if (!strncasecmp(p, "i:", 2) && (p == raw || !sip_sniff_isalnum((unsigned char)p[-1]))) { name = p; name_len = 2; }
+        else if (!strncasecmp(p, "call-id:", 8) && (p == raw || !sip_sniff_isalnum((unsigned char)p[-1]))) { name = p; name_len = 8; }
         if (name) {
             if (o + name_len + 1 >= cap) break;   /* keep room for the NUL */
             memcpy(out + o, name, name_len);
@@ -397,6 +399,65 @@ static void sip_export_text(const char *raw, char *out, size_t cap) {
         out[o++] = *p++;
     }
     out[o] = 0;
+}
+
+/* --- per-message dedup between the packet sniffer and Samsung logcat ---- */
+/* One raw key: direction, method or status code, CSeq number and method. The
+ * Call-ID is stored separately because the Samsung SIPMSG line does not carry
+ * one: a lookup without a Call-ID matches a single-call window, but as soon as
+ * two different Call-IDs were emitted under the same key the lookup refuses to
+ * merge, so concurrent calls that share a CSeq can never be collapsed. All
+ * timestamps must come from the same clock (CLOCK_MONOTONIC in root_diag.c);
+ * mixing clocks makes the window dead. */
+#define SIP_DUP_SLOTS 16
+struct sip_dup_slot { uint32_t key; uint32_t call_hash; int64_t t_ms; int used; };
+struct sip_dup_table { struct sip_dup_slot slot[SIP_DUP_SLOTS]; int pos; };
+
+static uint32_t sip_dup_update(uint32_t h, const char *s) {
+    while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+    return h;
+}
+
+static uint32_t sip_msg_key(int dir, int code, const char *method, long cseq, const char *cseq_m) {
+    uint32_t h = 2166136261u;
+    h ^= (uint32_t)(dir & 0xff); h *= 16777619u;
+    h ^= (uint32_t)(code & 0xffff); h *= 16777619u;
+    h = sip_dup_update(h, method ? method : "");
+    h ^= (uint32_t)cseq; h *= 16777619u;
+    h = sip_dup_update(h, cseq_m ? cseq_m : "");
+    return h;
+}
+
+static void sip_dup_note(struct sip_dup_table *tab, uint32_t key, uint32_t call_hash, int64_t t) {
+    tab->slot[tab->pos].key = key;
+    tab->slot[tab->pos].call_hash = call_hash;
+    tab->slot[tab->pos].t_ms = t;
+    tab->slot[tab->pos].used = 1;
+    tab->pos = (tab->pos + 1) % SIP_DUP_SLOTS;
+}
+
+/* Returns 1 when the message was already emitted within the window. A lookup
+ * that carries a Call-ID matches only records with that ID (or records without
+ * one); a wildcard lookup (call_hash == 0, e.g. the Samsung summary) matches
+ * only when the window holds at most one Call-ID for this key, so concurrent
+ * calls sharing a CSeq are never collapsed. */
+static int sip_dup_has(const struct sip_dup_table *tab, uint32_t key, uint32_t call_hash,
+                       int64_t t, int64_t window_ms) {
+    uint32_t seen = 0;
+    int count = 0, ambiguous = 0, matched = 0;
+    for (int i = 0; i < SIP_DUP_SLOTS; i++) {
+        const struct sip_dup_slot *s = &tab->slot[i];
+        if (!s->used || s->key != key) continue;
+        if (t < s->t_ms || t - s->t_ms >= window_ms) continue;
+        count++;
+        if (s->call_hash) {
+            if (!seen) seen = s->call_hash;
+            else if (seen != s->call_hash) ambiguous = 1;
+        }
+        if (call_hash && (!s->call_hash || s->call_hash == call_hash)) matched = 1;
+    }
+    if (call_hash) return matched;
+    return count > 0 && !ambiguous;
 }
 
 #endif

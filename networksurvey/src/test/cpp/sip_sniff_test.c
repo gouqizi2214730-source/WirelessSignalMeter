@@ -427,6 +427,63 @@ static int test_export_text(void) {
     return 0;
 }
 
+static int test_dup_table(void) {
+    struct sip_dup_table t;
+    memset(&t, 0, sizeof(t));
+    const uint32_t kIn = sip_msg_key(1, 0, "INVITE", 1, "INVITE");
+    const uint32_t kBye = sip_msg_key(1, 0, "BYE", 4, "BYE");
+    const uint32_t k200 = sip_msg_key(0, 200, "", 1, "INVITE");
+
+    /* Nothing recorded yet. */
+    CHECK(!sip_dup_has(&t, kIn, 0, 1000, 3000));
+
+    /* Same message from the sniffer, then the logcat summary one second later:
+       the summary must be suppressed (this is the pcap -> logcat order). */
+    sip_dup_note(&t, kIn, 0xAABBCCDDu, 1000);
+    CHECK(sip_dup_has(&t, kIn, 0, 2000, 3000));            /* Call-ID wildcard */
+    CHECK(sip_dup_has(&t, kIn, 0xAABBCCDDu, 2000, 3000));  /* same Call-ID */
+    CHECK(!sip_dup_has(&t, kIn, 0x11223344u, 2000, 3000)); /* other Call-ID */
+
+    /* A different message under the same call is not a duplicate. */
+    CHECK(!sip_dup_has(&t, kBye, 0, 2000, 3000));
+    CHECK(!sip_dup_has(&t, k200, 0, 2000, 3000));
+
+    /* Outside the window it is a new message again. */
+    CHECK(!sip_dup_has(&t, kIn, 0, 1000 + 3000, 3000));
+    CHECK(!sip_dup_has(&t, kIn, 0, 500, 3000));            /* older than the slot */
+
+    /* Two concurrent calls sharing a CSeq: two Call-IDs under the same key make
+       the wildcard lookup refuse to merge, so an ambiguous summary is kept. */
+    struct sip_dup_table two;
+    memset(&two, 0, sizeof(two));
+    sip_dup_note(&two, kIn, 0x11111111u, 5000);
+    sip_dup_note(&two, kIn, 0x22222222u, 5001);
+    CHECK(!sip_dup_has(&two, kIn, 0, 5500, 3000));         /* ambiguous, keep */
+    CHECK(sip_dup_has(&two, kIn, 0x11111111u, 5500, 3000));
+    CHECK(sip_dup_has(&two, kIn, 0x22222222u, 5500, 3000));
+
+    /* The monotonic clock the collector uses is int64 milliseconds; a large
+       base must behave like any other and not overflow the window math. */
+    struct sip_dup_table big;
+    memset(&big, 0, sizeof(big));
+    int64_t base = 900000000000LL;   /* ~28 years of uptime */
+    sip_dup_note(&big, kIn, 0x55u, base);
+    CHECK(sip_dup_has(&big, kIn, 0, base + 2999, 3000));
+    CHECK(!sip_dup_has(&big, kIn, 0, base + 3000, 3000));
+
+    /* Ring wrap: 16 slots, the 17th entry evicts the first. All entries belong
+       to the same call, so the wildcard still merges; injecting a second
+       Call-ID into the ring makes the window ambiguous again. */
+    struct sip_dup_table ring;
+    memset(&ring, 0, sizeof(ring));
+    for (int i = 0; i < SIP_DUP_SLOTS; i++) sip_dup_note(&ring, kIn, 0x55u, 100);
+    CHECK(sip_dup_has(&ring, kIn, 0, 200, 3000));          /* still one Call-ID */
+    sip_dup_note(&ring, kIn, 0x99999999u, 300);
+    CHECK(!sip_dup_has(&ring, kIn, 0, 400, 3000));         /* two Call-IDs now */
+    CHECK(sip_dup_has(&ring, kIn, 0x99999999u, 400, 3000));/* explicit ID still matches */
+    return 0;
+}
+
 static int run_all(void) {
     int rc;
     if ((rc = test_is_sip())) return rc;
@@ -438,6 +495,7 @@ static int run_all(void) {
     if ((rc = test_esp_null())) return rc;
     if ((rc = test_tcp_offport_adoption())) return rc;
     if ((rc = test_export_text())) return rc;
+    if ((rc = test_dup_table())) return rc;
     return 0;
 }
 

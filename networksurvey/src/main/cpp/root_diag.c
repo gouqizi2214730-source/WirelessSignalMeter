@@ -4597,36 +4597,12 @@ static uint32_t fnv1a(const char *p, int n) { uint32_t h = 2166136261u; for (int
    for 10 s once the sniffer had produced any SIP, which silently dropped
    INVITE/200/BYE whenever the capture path missed one (cross-packet
    reassembly gaps, packet loss); with ESP unwrapping working this became easy
-   to hit. Now the decision is per message: a summary is skipped only when a
-   record of the same direction/method-or-status/CSeq was emitted in the last
-   few seconds. pcap records always go out, so nothing is ever lost. */
-#define SIP_DUP_SLOTS 16
-struct sip_dup_slot { uint32_t key; int64_t t_ms; int used; };
-static struct sip_dup_slot g_sip_out[SIP_DUP_SLOTS];
-static int g_sip_out_pos;
+   to hit. Dedup is per message now and lives in sip_sniff.h so it is unit
+   tested. All timestamps come from mono_ms() (CLOCK_MONOTONIC): mixing it with
+   now_ms() made the window dead. pcap records always go out, so nothing is
+   ever lost. */
+static struct sip_dup_table g_sip_dup;
 
-static uint32_t sip_msg_key(int dir, int code, const char *method, long cseq, const char *cseq_m) {
-    char buf[64];
-    int n = snprintf(buf, sizeof(buf), "%d|%d|%s|%ld|%s", dir, code, method ? method : "", cseq, cseq_m ? cseq_m : "");
-    if (n < 0) return 0;
-    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    return fnv1a(buf, n);
-}
-
-static void sip_note_emitted(uint32_t key, int64_t t) {
-    g_sip_out[g_sip_out_pos].key = key;
-    g_sip_out[g_sip_out_pos].t_ms = t;
-    g_sip_out[g_sip_out_pos].used = 1;
-    g_sip_out_pos = (g_sip_out_pos + 1) % SIP_DUP_SLOTS;
-}
-
-static int sip_recently_emitted(uint32_t key, int64_t t, int64_t window_ms) {
-    for (int i = 0; i < SIP_DUP_SLOTS; i++)
-        if (g_sip_out[i].used && g_sip_out[i].key == key && t >= g_sip_out[i].t_ms &&
-            t - g_sip_out[i].t_ms < window_ms)
-            return 1;
-    return 0;
-}
 static int is_hexc(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 /* copy a short free-text field with identifiers removed and JSON-unsafe chars replaced */
 static void redact(const char *in, int n, char *out, int cap) {
@@ -4892,7 +4868,7 @@ static void sip_apply(const char *t, int tn, int dir, int has_sdp, uint32_t h,
     g_signal_json[json_n++] = '}';
     g_signal_json[json_n] = 0;
     emit_locked(g_signal_json);
-    sip_note_emitted(sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm), mono_ms());
+    sip_dup_note(&g_sip_dup, sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm), h, mono_ms());
     uc_sip(ev_ms(), dir == 1, method, code, cseqm, cseqn);
 
     int64_t now = mono_ms();
@@ -5251,9 +5227,9 @@ static void apply_lc_event(const struct lc_event *e) {
     if (!e) return;
     switch (e->kind) {
     case LC_SIP_SAMSUNG: {
-        int64_t msg_t = now_ms();
+        int64_t msg_t = mono_ms();
         uint32_t key = sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m);
-        if (!sip_recently_emitted(key, msg_t, 3000)) {
+        if (!sip_dup_has(&g_sip_dup, key, e->call_hash, msg_t, 3000)) {
             struct jb j; jb_init(&j, "sip");
             jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\"", e->tx ? "UL" : "DL");
             if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
