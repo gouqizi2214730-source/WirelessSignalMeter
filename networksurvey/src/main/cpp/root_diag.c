@@ -5216,6 +5216,36 @@ static void emit_ims_provider(const char *name, const char *status, const char *
     jb_emit(&j);
 }
 
+/* Exportable copy of the redacted SIP line: URIs, numbers and IPs were already
+   replaced by lc_redact_line; the Call-ID (i: / Call-ID:) is the one remaining
+   identifier, so its value is reduced to an FNV1a hash here. The result can
+   ride in the journal and the export because it keeps the message shape (method,
+   status, headers, SDP) without carrying an identifier. */
+static void sip_export_text(const char *raw, char *out, size_t cap) {
+    size_t o = 0;
+    const char *p = raw;
+    while (*p && o + 1 < cap) {
+        const char *name = NULL;
+        size_t name_len = 0;
+        if (p[0] == '[' && !strncmp(p + 1, "i:", 2)) { name = p; name_len = 3; }
+        else if (p[0] == '[' && !strncasecmp(p + 1, "call-id:", 8)) { name = p; name_len = 9; }
+        else if (!strncasecmp(p, "i:", 2) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 2; }
+        else if (!strncasecmp(p, "call-id:", 8) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 8; }
+        if (name) {
+            memcpy(out + o, name, name_len); o += name_len; p += name_len;
+            while (*p == ' ') { if (o + 1 < cap) out[o++] = *p; p++; }
+            const char *v = p;
+            while (*v && *v != ']' && *v != '\r' && *v != '\n') v++;
+            o += (size_t)snprintf(out + o, cap - o, "#%08x", fnv1a(p, (int)(v - p)));
+            p = v;
+            continue;
+        }
+        if (o + 1 < cap) out[o++] = *p;
+        p++;
+    }
+    out[o] = 0;
+}
+
 static void apply_lc_event(const struct lc_event *e) {
     if (!e) return;
     switch (e->kind) {
@@ -5230,10 +5260,16 @@ static void apply_lc_event(const struct lc_event *e) {
             if (e->raw && e->raw[0]) {
                 /* The Samsung IMS stack logs the SIP line it is about to send or
                    has received, on the AP, before any IPSec/TLS protection.
-                   The line is redacted (URIs, numbers, IPs) and rides only in
-                   the live detail tree; the export strips the key. */
+                   decoded_tree_private carries the redacted line for the live
+                   detail view; sip_text is the same line with the Call-ID
+                   hashed, safe for the journal and the export. */
+                char exportable[4200];
+                sip_export_text(e->raw, exportable, sizeof(exportable));
                 int json_n = j.n;
                 memcpy(g_signal_json, j.b, (size_t)json_n);
+                json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                                   ",\"sip_text\":");
+                signal_json_string(&json_n, exportable);
                 json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
                                    ",\"decoded_tree_private\":");
                 signal_json_string(&json_n, e->raw);
