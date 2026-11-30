@@ -76,6 +76,7 @@ static int sip_sniff_strncasecmp(const char *a, const char *b, unsigned long n) 
 #else
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #endif
 
 #define SIP_SNIFF_PORT 5060
