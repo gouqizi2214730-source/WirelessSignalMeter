@@ -108,9 +108,12 @@ private val recordNames = mapOf(
     "ims_session" to "IMS Session",
     "ims_media" to "RTP / RTCP",
     "sip" to "IMS SIP",
+    "nr_rach" to "NR RACH",
+    "lte_rach" to "LTE RACH",
 )
 
 private val fieldLabels = mapOf(
+    "sim" to "SIM",
     "rat" to "RAT", "pci" to "Physical Cell ID", "arfcn" to "ARFCN", "earfcn" to "EARFCN",
     "ul_earfcn" to "UL EARFCN", "ul_arfcn" to "UL ARFCN", "band" to "Band",
     "freq_mhz" to "Frequency", "ssb_arfcn" to "SSB ARFCN", "dl_arfcn" to "DL ARFCN",

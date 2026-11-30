@@ -15,29 +15,34 @@ static int run_queue_tests(void) {
     uint8_t b[4] = {9,9,9,9};
     diag_q_init(&q);
     CHECK(diag_q_empty(&q));
-    CHECK(diag_q_push(&q, a, 8));
-    CHECK(diag_q_push(&q, b, 4));
+    CHECK(diag_q_push(&q, a, 8, 0));
+    CHECK(diag_q_push(&q, b, 4, 0));
     CHECK(diag_q_count(&q) == 2);
     CHECK(diag_q_pop(&q, &it) && it.len == 8 && it.data[0] == 1 && it.data[7] == 8);
     CHECK(diag_q_pop(&q, &it) && it.len == 4 && it.data[0] == 9);
     CHECK(diag_q_empty(&q));
     CHECK(!diag_q_pop(&q, &it));
 
+    /* the SIM tag rides along with the record (DCI extended header) */
+    diag_q_init(&q);
+    CHECK(diag_q_push(&q, a, 8, 1));
+    CHECK(diag_q_pop(&q, &it) && it.sim == 1);
+
     /* fill then drop */
     diag_q_init(&q);
-    for (int i = 0; i < DIAG_Q_SLOTS; i++) CHECK(diag_q_push(&q, a, 8));
-    CHECK(!diag_q_push(&q, a, 8));
+    for (int i = 0; i < DIAG_Q_SLOTS; i++) CHECK(diag_q_push(&q, a, 8, 0));
+    CHECK(!diag_q_push(&q, a, 8, 0));
     CHECK(q.stats.dropped == 1);
     CHECK(diag_q_count(&q) == DIAG_Q_SLOTS);
 
     /* wrap the slot ring after draining some */
     for (int i = 0; i < 4; i++) CHECK(diag_q_pop(&q, &it));
-    for (int i = 0; i < 4; i++) CHECK(diag_q_push(&q, b, 4));
+    for (int i = 0; i < 4; i++) CHECK(diag_q_push(&q, b, 4, 0));
     CHECK(diag_q_count(&q) == DIAG_Q_SLOTS);
 
     diag_q_init(&q);
-    CHECK(!diag_q_push(&q, a, 0));
-    CHECK(diag_q_push(&q, a, 8));
+    CHECK(!diag_q_push(&q, a, 0, 0));
+    CHECK(diag_q_push(&q, a, 8, 0));
 
     /* priority classification: counters low, signalling/measurement high */
     CHECK(diag_code_priority(0xB888) == DIAG_PRIO_LOW);
@@ -136,9 +141,9 @@ static int run_queue_tests(void) {
     static struct diag_queue hi, lo;
     diag_q_init(&hi);
     diag_q_init(&lo);
-    CHECK(diag_q_push(&hi, a, 8));                 /* one RRC-class record */
-    for (int i = 0; i < DIAG_Q_SLOTS; i++) CHECK(diag_q_push(&lo, b, 4));  /* flood */
-    CHECK(!diag_q_push(&lo, b, 4));                /* low queue drops the excess */
+    CHECK(diag_q_push(&hi, a, 8, 0));                 /* one RRC-class record */
+    for (int i = 0; i < DIAG_Q_SLOTS; i++) CHECK(diag_q_push(&lo, b, 4, 0));  /* flood */
+    CHECK(!diag_q_push(&lo, b, 4, 0));                /* low queue drops the excess */
     CHECK(lo.stats.dropped == 1);
     CHECK(diag_q_count(&hi) == 1);                 /* high record survived */
     CHECK(diag_q_pop(&hi, &it) && it.len == 8 && it.data[0] == 1);
@@ -164,20 +169,20 @@ static int run_queue_tests(void) {
     static struct diag_latest_set latest;
     uint8_t packet[16];
     diag_latest_init(&latest);
-    CHECK(!diag_latest_push(&latest, 0xB8A7, a, 8));
-    CHECK(!diag_latest_push(&latest, 0xB821, a, 8));
+    CHECK(!diag_latest_push(&latest, 0xB8A7, a, 8, 0));
+    CHECK(!diag_latest_push(&latest, 0xB821, a, 8, 0));
     for (int i = 0; i < 64; i++) {
         packet[0] = (uint8_t)i;
-        CHECK(diag_latest_push(&latest, 0xB888, packet, sizeof packet));
+        CHECK(diag_latest_push(&latest, 0xB888, packet, sizeof packet, 0));
     }
     CHECK(diag_latest_count(&latest) == 1);
     CHECK(latest.superseded == 63);
     CHECK(diag_latest_pop(&latest, &it) && it.len == sizeof packet && it.data[0] == 63);
     CHECK(!diag_latest_pending(&latest));
     packet[0] = 1;
-    CHECK(diag_latest_push(&latest, 0xB888, packet, sizeof packet));
+    CHECK(diag_latest_push(&latest, 0xB888, packet, sizeof packet, 0));
     packet[0] = 2;
-    CHECK(diag_latest_push(&latest, 0xB842, packet, sizeof packet));
+    CHECK(diag_latest_push(&latest, 0xB842, packet, sizeof packet, 0));
     CHECK(diag_latest_count(&latest) == 2);
     int seen_pdsch = 0, seen_pdcp = 0;
     for (int n = 0; n < 2; n++) {
@@ -187,10 +192,10 @@ static int run_queue_tests(void) {
     }
     CHECK(seen_pdsch && seen_pdcp && !diag_latest_pending(&latest));
     diag_q_init(&lo);
-    for (int i = 0; i < DIAG_Q_SLOTS; i++) CHECK(diag_q_push(&lo, b, 4));
-    CHECK(diag_latest_push(&latest, 0xB860, a, 8));
+    for (int i = 0; i < DIAG_Q_SLOTS; i++) CHECK(diag_q_push(&lo, b, 4, 0));
+    CHECK(diag_latest_push(&latest, 0xB860, a, 8, 0));
     CHECK(diag_q_count(&lo) == DIAG_Q_SLOTS && lo.stats.dropped == 0);
-    CHECK(!diag_q_push(&lo, a, 8));
+    CHECK(!diag_q_push(&lo, a, 8, 0));
     CHECK(lo.stats.dropped == 1 && diag_latest_count(&latest) == 1);
     return 0;
 }

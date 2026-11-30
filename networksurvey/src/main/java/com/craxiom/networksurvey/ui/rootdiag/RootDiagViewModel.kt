@@ -1191,7 +1191,7 @@ class RootDiagViewModel internal constructor(
         private fun publish(now: Long) {
             metrics.entries.removeAll { (_, record) ->
                 when (record.type) {
-                    "nr_rach" -> false
+                    "nr_rach", "lte_rach" -> false
                     "nr_ssb_rx" -> now - record.receivedAt > NR_RX_SAMPLE_TIMEOUT
                     else -> now - record.receivedAt > DIAG_MEASUREMENT_TIMEOUT_MS
                 }
@@ -1360,7 +1360,7 @@ class RootDiagViewModel internal constructor(
                 "rrcReconfigurationComplete", "rrcConnectionReconfigurationComplete",
                 "rrcReestablishmentComplete", "rrcConnectionReestablishmentComplete", "securityModeFailure",
             )
-            val timelineEvent = type in setOf("event", "cell_change", "nas_release", "nr_rach") || isStateChange || completion
+            val timelineEvent = type in setOf("event", "cell_change", "nas_release", "nr_rach", "lte_rach") || isStateChange || completion
             if (timelineEvent) value.put("timeline_event", true)
             if (tasks != null && task != null && timelineEvent && type != "nr_rach") {
                 appendTaskEvent(tasks, task, value, type, messageRat, state, receivedTime, now)
@@ -1564,10 +1564,16 @@ class RootDiagViewModel internal constructor(
                 "cell_change" -> if (rat == "NR") {
                     removeMeasurements("nr_rach:")
                     removeMeasurements("nr_ssb_rx:")
+                } else {
+                    removeMeasurements("lte_rach:")
                 }
                 "nr_rach" -> if (record.source == "0xB88A" && value.has("ta") &&
                     value.optInt("pci", -1) in 0..1007 && value.optInt("arfcn", -1) in 1..3_279_165) {
                     storeMeasurement("nr_rach:serving", record)
+                }
+                "lte_rach" -> if (record.source == "0xB168" && value.has("ta") &&
+                    value.optInt("pci", -1) in 0..503 && value.optInt("arfcn", -1) in 0..262_143) {
+                    storeMeasurement("lte_rach:serving", record)
                 }
                 "lte_cell", "lte_mib" -> receiveLteCell(record)
                 in signalTypes -> receiveMeasurement(record, rat)
@@ -2643,9 +2649,9 @@ class RootDiagViewModel internal constructor(
             "lte_rank", "lte_ca", "ims_media",
         )
         val processObservationTypes =
-            setOf("rrc", "nas", "sip", "nr_rach", "cell_change", "nas_pdu", "nas_qos", "nas_release")
+            setOf("rrc", "nas", "sip", "nr_rach", "lte_rach", "cell_change", "nas_pdu", "nas_qos", "nas_release")
         val signalingTypes = setOf(
-            "rrc", "nas", "nas_pdu", "nas_qos", "nas_mm", "nas_release", "sip", "event", "nr_rach",
+            "rrc", "nas", "nas_pdu", "nas_qos", "nas_mm", "nas_release", "sip", "event", "nr_rach", "lte_rach",
             "ims_call", "ims_reg", "ims_session", "ims_reg_log", "ims_state", "cell_change",
         )
     }

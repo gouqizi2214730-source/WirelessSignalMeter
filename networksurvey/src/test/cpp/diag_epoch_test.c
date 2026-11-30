@@ -79,7 +79,7 @@ static int enqueue(uint16_t code, uint64_t time, int pci, long arfcn) {
     put_le(record + 12, (uint64_t)pci, 2);
     put_le(record + 14, (uint64_t)arfcn, 4);
     return diag_q_push(diag_code_priority(code) == DIAG_PRIO_HIGH ? &g_dq : &g_dq_lo,
-                       record, sizeof(record));
+                       record, sizeof(record), 0);
 }
 
 static int enqueue_pdsch(uint64_t time, int scale) {
@@ -100,7 +100,7 @@ static int enqueue_pdsch(uint64_t time, int scale) {
     put_le(row + 32, (uint64_t)(1000 * scale), 8);
     put_le(row + 40, (uint64_t)(200 * scale), 8);
     put_le(row + 48, (uint64_t)(1200 * scale), 8);
-    return diag_q_push(&g_dq_lo, record, sizeof(record));
+    return diag_q_push(&g_dq_lo, record, sizeof(record), 0);
 }
 
 static void reset(void) {
