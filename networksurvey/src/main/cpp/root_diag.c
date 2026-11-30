@@ -5591,9 +5591,13 @@ static void pcap_sip_handle(struct sip_sniff_pkt *p, int trusted, int ul) {
         pcap_port_note(p->dport);
         int looks_sip = p->payload_len >= 8 &&
                         sip_sniff_is_sip((const char *)p->payload, p->payload_len > 128 ? 128 : p->payload_len);
-        if (!hit && !looks_sip) return;
+        /* trusted marks an ESP-unwrapped IMS bearer: the UE side of the TCP
+           connection uses a random port (8101 in the reference capture), so
+           only the flow table can decide whether a later segment belongs to an
+           adopted SIP stream. Untrusted traffic must look like SIP up front. */
+        if (!hit && !looks_sip && !trusted) return;
         l_pcap.pkts++;
-        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, p, trusted, pcap_tcp_cb, NULL, mono_ms());
+        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, p, trusted || hit, pcap_tcp_cb, NULL, mono_ms());
     }
 }
 

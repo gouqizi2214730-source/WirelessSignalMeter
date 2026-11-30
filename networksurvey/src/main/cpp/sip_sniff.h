@@ -178,24 +178,39 @@ static int sip_sniff_ipv6(const uint8_t *p, int n, struct sip_sniff_pkt *o) {
 }
 
 /* ESP (RFC 4303) with NULL encryption (RFC 2410), the IMS signalling bearer
-   configuration on this network: SPI (4) + sequence (4), no IV, then the inner
-   packet in clear, then 0..255 bytes of padding, the pad length and the
-   next-header byte. Returns 1 with the inner transport header when the tail is
-   consistent and next-header is TCP/UDP; 0 for a real cipher or a broken tail.
-   esp points at the SPI and esp_len runs to the end of the IP payload. */
+   configuration on this network. NULL drops the IV, but the authentication
+   algorithm still appends its ICV: the SM-S9370 capture (27/27 packets) shows
+   SHA1-96, i.e. 12 bytes. Layout:
+       SPI(4) + sequence(4) + plaintext inner packet + padding(0..255)
+       + pad-length + next-header + ICV(12 or 16)
+   The block is parsed by trying the common ICV sizes and accepting the first
+   consistent tail: pad-length in range, next-header TCP/UDP, and a valid TCP
+   data offset. A real cipher leaves random bytes where the TCP header would
+   be, so every candidate fails and nothing is emitted. esp points at the SPI
+   and esp_len runs to the end of the IP payload. */
 static int sip_sniff_esp_null(const uint8_t *esp, int esp_len,
                               const uint8_t **inner, int *inner_len, int *nh) {
-    if (!esp || esp_len < 10) return 0;
-    int body = esp_len - 8;                 /* past SPI + sequence */
-    if (body < 2) return 0;
-    int pad = esp[8 + body - 2];
-    int inner_n = body - 2 - pad;
-    int next = esp[8 + body - 1];
-    if (inner_n < 8 || (next != 6 && next != 17)) return 0;
-    *inner = esp + 8;
-    *inner_len = inner_n;
-    *nh = next;
-    return 1;
+    static const int icvs[] = { 12, 16, 0 };
+    if (!esp || esp_len < 8 + 8 + 2) return 0;   /* SPI+seq + min inner + tail */
+    int body = esp_len - 8;
+    for (int k = 0; k < 3; k++) {
+        int icv = icvs[k];
+        if (body - icv - 2 < 8) continue;
+        int next = esp[8 + body - 1 - icv];
+        int pad = esp[8 + body - 2 - icv];
+        int inner_n = body - 2 - pad - icv;
+        if (inner_n < 8 || (next != 6 && next != 17)) continue;
+        if (next == 6) {
+            if (inner_n < 20) continue;
+            int doff = (esp[8 + 12] >> 4) * 4;
+            if (doff < 20 || doff > inner_n) continue;
+        }
+        *inner = esp + 8;
+        *inner_len = inner_n;
+        *nh = next;
+        return 1;
+    }
+    return 0;
 }
 
 /* Both endpoints on port 5060 is the norm (UE and P-CSCF); a single side is

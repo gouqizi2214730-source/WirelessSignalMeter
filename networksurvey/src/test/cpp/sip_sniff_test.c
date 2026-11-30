@@ -255,58 +255,71 @@ static int test_tcp_flow_slots(void) {
 }
 
 static int test_esp_null(void) {
-    /* ESP NULL (RFC 2410) around a TCP segment that carries one SIP request:
-       SPI(4) + seq(4) + inner + padding(3) + pad-length(3) + next-header(TCP). */
+    /* ESP NULL around a TCP segment carrying one SIP request. The reference
+       capture (SM-S9370, China Telecom) uses SHA1-96: 12-byte ICV after the
+       pad-length/next-header tail. icv = 0 and 16 are supported as well. */
     const char *req = "INVITE sip:a@b SIP/2.0\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
     int req_len = (int)strlen(req);
     uint8_t tcp[256];
     memset(tcp, 0, sizeof(tcp));
     tcp[0] = 0x13; tcp[1] = 0xC6;      /* sport 5062 */
-    tcp[2] = 0x13; tcp[3] = 0xC7;      /* dport 5063 */
-    tcp[12] = 0x50;                    /* data offset 5 words */
+    tcp[2] = 0x1F; tcp[3] = 0xA5;      /* dport 8101 (random UE port) */
+    tcp[12] = 0x50;
     memcpy(tcp + 20, req, (size_t)req_len);
     int tcp_len = 20 + req_len;
 
-    uint8_t esp[512];
-    memset(esp, 0, sizeof(esp));
-    esp[3] = 0xAA;                     /* SPI */
-    esp[7] = 0x01;                     /* sequence */
-    memcpy(esp + 8, tcp, (size_t)tcp_len);
-    int pad = 3;
-    int esp_len = 8 + tcp_len + pad + 2;
-    esp[8 + tcp_len + pad] = (uint8_t)pad;
-    esp[8 + tcp_len + pad + 1] = 6;    /* next header = TCP */
+    static const int icvs[] = { 12, 16, 0 };
+    for (int k = 0; k < 3; k++) {
+        int icv = icvs[k];
+        uint8_t esp[512];
+        memset(esp, 0, sizeof(esp));
+        esp[3] = 0xAA;                 /* SPI */
+        esp[7] = 0x01;                 /* sequence */
+        memcpy(esp + 8, tcp, (size_t)tcp_len);
+        int pad = 2;
+        int body = tcp_len + pad + 2 + icv;
+        esp[8 + tcp_len + pad] = (uint8_t)pad;
+        esp[8 + tcp_len + pad + 1] = 6;    /* next header = TCP */
+        /* the ICV itself is opaque to the parser */
+        for (int i = 0; i < icv; i++) esp[8 + tcp_len + pad + 2 + i] = (uint8_t)(0x40 + i);
 
-    const uint8_t *inner = NULL;
-    int inner_len = 0, nh = 0;
-    CHECK(sip_sniff_esp_null(esp, esp_len, &inner, &inner_len, &nh));
-    CHECK(nh == 6);
-    CHECK(inner_len == tcp_len);
+        const uint8_t *inner = NULL;
+        int inner_len = 0, nh = 0;
+        CHECK(sip_sniff_esp_null(esp, 8 + body, &inner, &inner_len, &nh));
+        CHECK(nh == 6);
+        CHECK(inner_len == tcp_len);
 
-    struct sip_sniff_pkt p;
-    memset(&p, 0, sizeof(p));
-    CHECK(sip_sniff_tcp(inner, inner_len, &p));
-    CHECK(p.proto == 6);
-    CHECK(p.sport == 5062 && p.dport == 5063);
-    CHECK(p.payload_len == req_len);
-    CHECK(sip_sniff_is_sip((const char *)p.payload, p.payload_len));
-    CHECK(sip_sniff_port_hit(&p));     /* 5062/5063 are IMS signalling ports */
+        struct sip_sniff_pkt p;
+        memset(&p, 0, sizeof(p));
+        CHECK(sip_sniff_tcp(inner, inner_len, &p));
+        CHECK(p.sport == 5062 && p.dport == 8101);
+        CHECK(p.payload_len == req_len);
+        CHECK(sip_sniff_is_sip((const char *)p.payload, p.payload_len));
+        CHECK(sip_sniff_port_hit(&p));         /* 5062 is an IMS signalling port */
 
-    static struct sip_tcp_flow flows[SIP_TCP_FLOWS];
-    struct seen s;
-    memset(flows, 0, sizeof(flows));
-    memset(&s, 0, sizeof(s));
-    p.ul = 1;
-    sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 1);
-    CHECK(s.count == 1);
-    CHECK(!memcmp(s.text[0], req, (size_t)req_len));
+        static struct sip_tcp_flow flows[SIP_TCP_FLOWS];
+        struct seen s;
+        memset(flows, 0, sizeof(flows));
+        memset(&s, 0, sizeof(s));
+        p.ul = 1;
+        sip_tcp_feed(flows, SIP_TCP_FLOWS, &p, 1, capture, &s, 1);
+        CHECK(s.count == 1);
+        CHECK(!memcmp(s.text[0], req, (size_t)req_len));
+    }
 
     /* A real cipher (next header 50) or a broken pad-length is rejected. */
+    uint8_t esp[512];
+    memset(esp, 0, sizeof(esp));
+    int pad = 2, icv = 12;
+    memcpy(esp + 8, tcp, (size_t)tcp_len);
+    esp[8 + tcp_len + pad] = (uint8_t)pad;
     esp[8 + tcp_len + pad + 1] = 50;
-    CHECK(!sip_sniff_esp_null(esp, esp_len, &inner, &inner_len, &nh));
+    const uint8_t *inner = NULL;
+    int inner_len = 0, nh = 0;
+    CHECK(!sip_sniff_esp_null(esp, 8 + tcp_len + pad + 2 + icv, &inner, &inner_len, &nh));
     esp[8 + tcp_len + pad + 1] = 6;
     esp[8 + tcp_len + pad] = 200;
-    CHECK(!sip_sniff_esp_null(esp, esp_len, &inner, &inner_len, &nh));
+    CHECK(!sip_sniff_esp_null(esp, 8 + tcp_len + pad + 2 + icv, &inner, &inner_len, &nh));
     return 0;
 }
 
