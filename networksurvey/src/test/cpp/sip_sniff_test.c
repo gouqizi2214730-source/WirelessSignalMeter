@@ -16,6 +16,17 @@ int _fltused = 0;
 
 #define CHECK(cond) do { if (!(cond)) return __LINE__; } while (0)
 
+/* String helpers for the host build (no libc on the Windows runner). */
+static int has(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) if (!strncmp(p, needle, nl)) return 1;
+    return 0;
+}
+static int same_str(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
 /* --- captured SIP callbacks ------------------------------------------- */
 struct seen {
     char text[2][512];
@@ -356,6 +367,66 @@ static int test_tcp_offport_adoption(void) {
     return 0;
 }
 
+static int test_export_text(void) {
+    char out[256];
+
+    /* Compact Call-ID header: the value is replaced by #hash, the rest is kept. */
+    const char *line1 = "[-->] INVITE sip:a@b SIP/2.0 [i: abc123def456] [CSeq: 1 INVITE]";
+    sip_export_text(line1, out, sizeof(out));
+    CHECK(has(out, "[i: #"));
+    CHECK(!has(out, "abc123def456"));
+    CHECK(has(out, "[CSeq: 1 INVITE]"));
+    CHECK(has(out, "INVITE sip:a@b SIP/2.0"));
+
+    /* Long form header. */
+    const char *line2 = "SIP/2.0 200 OK\r\nCall-ID: zz-xx-99\r\nCSeq: 4 BYE\r\n";
+    sip_export_text(line2, out, sizeof(out));
+    CHECK(has(out, "Call-ID: #"));
+    CHECK(!has(out, "zz-xx-99"));
+    CHECK(has(out, "CSeq: 4 BYE"));
+
+    /* Identical Call-IDs hash identically, different ones do not. */
+    char a[128], b[128];
+    sip_export_text("[i: same-id]", a, sizeof(a));
+    sip_export_text("[i: same-id]", b, sizeof(b));
+    CHECK(same_str(a, b));
+    sip_export_text("[i: other-id]", b, sizeof(b));
+    CHECK(!same_str(a, b));
+
+    /* No Call-ID: the line passes through unchanged. */
+    sip_export_text("[-->] ACK sip:a@b SIP/2.0", out, sizeof(out));
+    CHECK(same_str(out, "[-->] ACK sip:a@b SIP/2.0"));
+
+    /* A hash never overflows a buffer that is smaller than the input. */
+    const char *line3 = "[i: 0123456789abcdef0123456789abcdef] trailing text that must be cut";
+    for (size_t cap = 8; cap <= 40; cap++) {
+        char small[64];
+        memset(small, 0x7f, sizeof(small));
+        sip_export_text(line3, small, cap);
+        CHECK(small[cap - 1] == 0 || strlen(small) < cap);   /* NUL inside cap */
+        size_t n = 0;
+        while (n < cap && small[n]) n++;
+        CHECK(n < cap);                                       /* terminated */
+        CHECK(small[n] == 0);
+        for (size_t i = n + 1; i < sizeof(small); i++) CHECK((unsigned char)small[i] == 0x7f);
+    }
+
+    /* A header name that cannot fit is dropped, not written past the end. */
+    char tiny[16];
+    memset(tiny, 0x55, sizeof(tiny));
+    sip_export_text("[Call-ID: abcdef]", tiny, 12);
+    size_t t = 0;
+    while (t < 12 && tiny[t]) t++;
+    CHECK(t < 12);
+    CHECK(tiny[t] == 0);
+
+    /* NULL and zero-capacity inputs are tolerated. */
+    sip_export_text(NULL, out, sizeof(out));
+    CHECK(out[0] == 0);
+    sip_export_text("[i: x]", out, 0);
+    return 0;
+}
+
 static int run_all(void) {
     int rc;
     if ((rc = test_is_sip())) return rc;
@@ -366,6 +437,7 @@ static int run_all(void) {
     if ((rc = test_tcp_flow_slots())) return rc;
     if ((rc = test_esp_null())) return rc;
     if ((rc = test_tcp_offport_adoption())) return rc;
+    if ((rc = test_export_text())) return rc;
     return 0;
 }
 

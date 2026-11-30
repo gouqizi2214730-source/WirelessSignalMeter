@@ -236,12 +236,6 @@ static pid_t g_lc_pid = -1;
 static pthread_t g_lc_th;
 static int g_lc_started, g_lc_fmt, g_lc_alive;
 static unsigned long g_lc_read, g_lc_lines, g_lc_sip, g_lc_rcs;
-/* Last SIP emitted by the AF_PACKET sniffer. While it is fresh the logcat
-   lines only feed the call state machine: the pcap record of the same
-   message already carries the full text, so emitting the summary too would
-   double every line in the signaling list. If the sniffer stops seeing SIP
-   (encrypted bearer, non-standard port) the summaries resume after 10 s. */
-static int64_t g_pcap_last_ms;
 static int64_t g_lc_start;
 static int g_diag_ims_pkts;
 static void handle_record(const uint8_t *rec, int len);
@@ -4597,6 +4591,42 @@ static void parse_nr_b883(const uint8_t *b, int n) {
    Summary fields never carry URIs, numbers, identities or IP addresses; Call-ID is a 32-bit hash.
    The private detail tree is retained only in the live signaling view and removed from diagnostics exports. */
 static uint32_t fnv1a(const char *p, int n) { uint32_t h = 2166136261u; for (int i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 16777619u; } return h; }
+
+/* SIP records already emitted, so the Samsung logcat summary does not duplicate
+   a pcap record of the same message. The old rule suppressed every logcat line
+   for 10 s once the sniffer had produced any SIP, which silently dropped
+   INVITE/200/BYE whenever the capture path missed one (cross-packet
+   reassembly gaps, packet loss); with ESP unwrapping working this became easy
+   to hit. Now the decision is per message: a summary is skipped only when a
+   record of the same direction/method-or-status/CSeq was emitted in the last
+   few seconds. pcap records always go out, so nothing is ever lost. */
+#define SIP_DUP_SLOTS 16
+struct sip_dup_slot { uint32_t key; int64_t t_ms; int used; };
+static struct sip_dup_slot g_sip_out[SIP_DUP_SLOTS];
+static int g_sip_out_pos;
+
+static uint32_t sip_msg_key(int dir, int code, const char *method, long cseq, const char *cseq_m) {
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%d|%d|%s|%ld|%s", dir, code, method ? method : "", cseq, cseq_m ? cseq_m : "");
+    if (n < 0) return 0;
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    return fnv1a(buf, n);
+}
+
+static void sip_note_emitted(uint32_t key, int64_t t) {
+    g_sip_out[g_sip_out_pos].key = key;
+    g_sip_out[g_sip_out_pos].t_ms = t;
+    g_sip_out[g_sip_out_pos].used = 1;
+    g_sip_out_pos = (g_sip_out_pos + 1) % SIP_DUP_SLOTS;
+}
+
+static int sip_recently_emitted(uint32_t key, int64_t t, int64_t window_ms) {
+    for (int i = 0; i < SIP_DUP_SLOTS; i++)
+        if (g_sip_out[i].used && g_sip_out[i].key == key && t >= g_sip_out[i].t_ms &&
+            t - g_sip_out[i].t_ms < window_ms)
+            return 1;
+    return 0;
+}
 static int is_hexc(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 /* copy a short free-text field with identifiers removed and JSON-unsafe chars replaced */
 static void redact(const char *in, int n, char *out, int cap) {
@@ -4862,6 +4892,7 @@ static void sip_apply(const char *t, int tn, int dir, int has_sdp, uint32_t h,
     g_signal_json[json_n++] = '}';
     g_signal_json[json_n] = 0;
     emit_locked(g_signal_json);
+    sip_note_emitted(sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm), mono_ms());
     uc_sip(ev_ms(), dir == 1, method, code, cseqm, cseqn);
 
     int64_t now = mono_ms();
@@ -5216,41 +5247,13 @@ static void emit_ims_provider(const char *name, const char *status, const char *
     jb_emit(&j);
 }
 
-/* Exportable copy of the redacted SIP line: URIs, numbers and IPs were already
-   replaced by lc_redact_line; the Call-ID (i: / Call-ID:) is the one remaining
-   identifier, so its value is reduced to an FNV1a hash here. The result can
-   ride in the journal and the export because it keeps the message shape (method,
-   status, headers, SDP) without carrying an identifier. */
-static void sip_export_text(const char *raw, char *out, size_t cap) {
-    size_t o = 0;
-    const char *p = raw;
-    while (*p && o + 1 < cap) {
-        const char *name = NULL;
-        size_t name_len = 0;
-        if (p[0] == '[' && !strncmp(p + 1, "i:", 2)) { name = p; name_len = 3; }
-        else if (p[0] == '[' && !strncasecmp(p + 1, "call-id:", 8)) { name = p; name_len = 9; }
-        else if (!strncasecmp(p, "i:", 2) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 2; }
-        else if (!strncasecmp(p, "call-id:", 8) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 8; }
-        if (name) {
-            memcpy(out + o, name, name_len); o += name_len; p += name_len;
-            while (*p == ' ') { if (o + 1 < cap) out[o++] = *p; p++; }
-            const char *v = p;
-            while (*v && *v != ']' && *v != '\r' && *v != '\n') v++;
-            o += (size_t)snprintf(out + o, cap - o, "#%08x", fnv1a(p, (int)(v - p)));
-            p = v;
-            continue;
-        }
-        if (o + 1 < cap) out[o++] = *p;
-        p++;
-    }
-    out[o] = 0;
-}
-
 static void apply_lc_event(const struct lc_event *e) {
     if (!e) return;
     switch (e->kind) {
     case LC_SIP_SAMSUNG: {
-        if (!(g_pcap_last_ms && now_ms() - g_pcap_last_ms < 10000)) {
+        int64_t msg_t = now_ms();
+        uint32_t key = sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m);
+        if (!sip_recently_emitted(key, msg_t, 3000)) {
             struct jb j; jb_init(&j, "sip");
             jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\"", e->tx ? "UL" : "DL");
             if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
@@ -5530,7 +5533,6 @@ static void pcap_sip_record(const uint8_t *raw, int len, int ul) {
     for (int i = 0; i + 3 < len; i++)
         if (text[i] == 'm' && text[i + 1] == '=' && (text[i + 2] == 'a' || text[i + 2] == 'v')) { has_sdp = 1; break; }
     pthread_mutex_lock(&g_mu);
-    g_pcap_last_ms = now_ms();
     sip_apply(text, len, ul ? 1 : 0, has_sdp, h, 0, 0, "pcap");
     pthread_mutex_unlock(&g_mu);
     l_pcap.sip++;

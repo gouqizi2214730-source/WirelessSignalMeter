@@ -44,6 +44,17 @@ static int sip_sniff_memcmp(const void *a, const void *b, unsigned long n) {
     return 0;
 }
 static unsigned long sip_sniff_strlen(const char *s) { unsigned long n = 0; while (s[n]) n++; return n; }
+static int sip_sniff_strncmp(const char *a, const char *b, unsigned long n) {
+    while (n--) {
+        int ca = (unsigned char)*a++, cb = (unsigned char)*b++;
+        if (ca != cb) return ca - cb;
+        if (!ca) return 0;
+    }
+    return 0;
+}
+static int sip_sniff_isalnum(int c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
 static int sip_sniff_strncasecmp(const char *a, const char *b, unsigned long n) {
     while (n--) {
         int ca = (unsigned char)*a++, cb = (unsigned char)*b++;
@@ -59,7 +70,9 @@ static int sip_sniff_strncasecmp(const char *a, const char *b, unsigned long n) 
 #define memmove sip_sniff_memmove
 #define memcmp sip_sniff_memcmp
 #define strlen sip_sniff_strlen
+#define strncmp sip_sniff_strncmp
 #define strncasecmp sip_sniff_strncasecmp
+#define isalnum sip_sniff_isalnum
 #else
 #include <string.h>
 #include <strings.h>
@@ -338,6 +351,51 @@ static void sip_tcp_feed(struct sip_tcp_flow *flows, int nflows, const struct si
         f->len[slot] += take;
     }
     sip_tcp_drain(f, slot, cb, ctx);
+}
+
+/* Exportable copy of a redacted SIP line. lc_redact_line already replaced URIs,
+ * numbers and IP addresses; the Call-ID (i: / Call-ID:) is the remaining
+ * identifier, so its value is reduced to an FNV1a hash. Every write is bounded:
+ * the name only starts when name + 9 hash characters + NUL still fit, the hash
+ * is written with a fixed loop (no snprintf length accounting), and the result
+ * is always NUL terminated inside cap. */
+static uint32_t sip_text_hash(const char *p, int n) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 16777619u; }
+    return h;
+}
+
+static void sip_export_text(const char *raw, char *out, size_t cap) {
+    size_t o = 0;
+    const char *p = raw;
+    if (!out || cap == 0) return;
+    if (!raw) { out[0] = 0; return; }
+    while (*p && o + 1 < cap) {
+        const char *name = NULL;
+        size_t name_len = 0;
+        if (p[0] == '[' && !strncmp(p + 1, "i:", 2)) { name = p; name_len = 3; }
+        else if (p[0] == '[' && !strncasecmp(p + 1, "call-id:", 8)) { name = p; name_len = 9; }
+        else if (!strncasecmp(p, "i:", 2) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 2; }
+        else if (!strncasecmp(p, "call-id:", 8) && (p == raw || !isalnum((unsigned char)p[-1]))) { name = p; name_len = 8; }
+        if (name) {
+            if (o + name_len + 1 >= cap) break;   /* keep room for the NUL */
+            memcpy(out + o, name, name_len);
+            p += name_len;
+            o += name_len;
+            while (*p == ' ' && o + 1 < cap) out[o++] = *p++;
+            if (o + 10 > cap) { out[o] = 0; return; }   /* '#h8h8h8h8' + NUL */
+            const char *v = p;
+            while (*v && *v != ']' && *v != '\r' && *v != '\n') v++;
+            uint32_t h = sip_text_hash(p, (int)(v - p));
+            static const char hexd[] = "0123456789abcdef";
+            out[o++] = '#';
+            for (int i = 0; i < 8; i++) out[o++] = hexd[(h >> (28 - 4 * i)) & 15];
+            p = v;
+            continue;
+        }
+        out[o++] = *p++;
+    }
+    out[o] = 0;
 }
 
 #endif
