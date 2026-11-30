@@ -5420,10 +5420,44 @@ static void *logcat_thread(void *arg) {
    registration/call state machine behave identically for both sources.
    TCP streams are reassembled by Content-Length (see sip_sniff.h). */
 #define PCAP_BUF 65536
+
+/* Counters live in the sniffer thread and are published once a second under
+   g_mu, so the status line never races with packet processing. The first
+   version bound ETH_P_IP/ETH_P_IPV6 on the packet socket and saw zero packets:
+   rmnet data devices are RAWIP, they have no ethertype, so the kernel delivers
+   nothing to an ETH_P_IP socket. It now binds ETH_P_ALL and sorts v4/v6 by the
+   version nibble, which is what tcpdump does on the same devices. SIP is also
+   accepted on a non-5060 port when the first line is a SIP request/status
+   line, because operators pick the P-CSCF port from the network. */
+struct pcap_port_stat { int port; unsigned long n; };
+struct pcap_snapshot {
+    unsigned long pkts, sip, ip, udp, tcp, esp4, sip_offport;
+    struct pcap_port_stat ports[8];
+};
 static int g_pcap_started;
 static pthread_t g_pcap_th;
-static unsigned long g_pcap_pkts, g_pcap_sip;
+static struct pcap_snapshot g_pcap_snap;   /* published under g_mu */
+static struct pcap_snapshot l_pcap;        /* owned by the sniffer thread */
 static struct sip_tcp_flow g_pcap_tcp[SIP_TCP_FLOWS];
+
+static void pcap_port_note(int port) {
+    if (port <= 0) return;
+    for (int i = 0; i < 8; i++)
+        if (l_pcap.ports[i].n && l_pcap.ports[i].port == port) { l_pcap.ports[i].n++; return; }
+    int slot = -1;
+    unsigned long min = ~0UL;
+    for (int i = 0; i < 8; i++) {
+        if (!l_pcap.ports[i].n) { slot = i; break; }
+        if (l_pcap.ports[i].n < min) { min = l_pcap.ports[i].n; slot = i; }
+    }
+    if (slot >= 0) { l_pcap.ports[slot].port = port; l_pcap.ports[slot].n = 1; }
+}
+
+static void pcap_publish(void) {
+    pthread_mutex_lock(&g_mu);
+    g_pcap_snap = l_pcap;
+    pthread_mutex_unlock(&g_mu);
+}
 
 static void pcap_sip_record(const uint8_t *raw, int len, int ul) {
     if (len <= 0 || len > 16384) return;   /* same cap as the 0x156E path */
@@ -5445,10 +5479,10 @@ static void pcap_sip_record(const uint8_t *raw, int len, int ul) {
     for (int i = 0; i + 3 < len; i++)
         if (text[i] == 'm' && text[i + 1] == '=' && (text[i + 2] == 'a' || text[i + 2] == 'v')) { has_sdp = 1; break; }
     pthread_mutex_lock(&g_mu);
-    g_pcap_sip++;
     g_pcap_last_ms = now_ms();
     sip_apply(text, len, ul ? 1 : 0, has_sdp, h, 0, 0, "pcap");
     pthread_mutex_unlock(&g_mu);
+    l_pcap.sip++;
 }
 
 static void pcap_tcp_cb(const char *text, int len, int ul, void *ctx) {
@@ -5456,14 +5490,40 @@ static void pcap_tcp_cb(const char *text, int len, int ul, void *ctx) {
     pcap_sip_record((const uint8_t *)text, len, ul);
 }
 
-static void pcap_handle(const uint8_t *pkt, int n, int v6, int ul) {
+static void pcap_handle(const uint8_t *pkt, int n, int ul) {
+    if (n < 20) return;
+    int ver = pkt[0] >> 4;
+    if (ver != 4 && ver != 6) return;             /* not IP */
+    l_pcap.ip++;
+    if (ver == 4 && pkt[9] == 50) { l_pcap.esp4++; return; }   /* IPSec: ports invisible */
     struct sip_sniff_pkt p;
-    int ok = v6 ? sip_sniff_ipv6(pkt, n, &p) : sip_sniff_ipv4(pkt, n, &p);
-    if (!ok || !sip_sniff_port_hit(&p)) return;
+    int ok = ver == 6 ? sip_sniff_ipv6(pkt, n, &p) : sip_sniff_ipv4(pkt, n, &p);
+    if (!ok) return;
     p.ul = ul;
-    g_pcap_pkts++;
-    if (p.proto == 17) pcap_sip_record(p.payload, p.payload_len, ul);
-    else sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, &p, pcap_tcp_cb, NULL, mono_ms());
+    int hit = sip_sniff_port_hit(&p);
+    if (p.proto == 17) {
+        l_pcap.udp++;
+        pcap_port_note(p.dport);
+        if (hit) {
+            l_pcap.pkts++;
+            pcap_sip_record(p.payload, p.payload_len, ul);
+        } else if (sip_sniff_is_sip((const char *)p.payload, p.payload_len)) {
+            /* The P-CSCF port is network-assigned; accept any plaintext
+               datagram whose first line is a SIP request/status line. */
+            l_pcap.sip_offport++;
+            l_pcap.pkts++;
+            pcap_sip_record(p.payload, p.payload_len, ul);
+        }
+    } else {
+        l_pcap.tcp++;
+        pcap_port_note(p.dport);
+        /* Non-port SIP over TCP would need the flow to be adopted after its
+           first segment; telephony IMS uses UDP, so port 5060 is the only
+           reassembly entry point for now. */
+        if (!hit) return;
+        l_pcap.pkts++;
+        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, &p, pcap_tcp_cb, NULL, mono_ms());
+    }
 }
 
 static void *pcap_thread(void *arg) {
@@ -5472,9 +5532,8 @@ static void *pcap_thread(void *arg) {
     if (!buf) return NULL;
     int backoff = 2000;
     while (!g_stop) {
-        int fd4 = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_IP));
-        int fd6 = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_IPV6));
-        if (fd4 < 0 && fd6 < 0) {
+        int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_ALL));
+        if (fd < 0) {
             char why[48];
             snprintf(why, sizeof(why), "socket_errno:%d", errno);
             pthread_mutex_lock(&g_mu);
@@ -5484,34 +5543,31 @@ static void *pcap_thread(void *arg) {
             if (backoff < 60000) backoff *= 2;
             continue;
         }
-        elog("SIP sniffer started (v4 fd=%d v6 fd=%d, port %d)", fd4, fd6, SIP_SNIFF_PORT);
+        elog("SIP sniffer started (fd=%d, ETH_P_ALL)", fd);
         pthread_mutex_lock(&g_mu);
-        emit_ims_provider("af_packet", "available", "true", "sip_5060");
+        emit_ims_provider("af_packet", "available", "true", "sip_any_port");
         pthread_mutex_unlock(&g_mu);
         backoff = 2000;
-        while (!g_stop && (fd4 >= 0 || fd6 >= 0)) {
-            struct pollfd pf[2];
-            int nfds = 0;
-            if (fd4 >= 0) { pf[nfds].fd = fd4; pf[nfds].events = POLLIN; nfds++; }
-            if (fd6 >= 0) { pf[nfds].fd = fd6; pf[nfds].events = POLLIN; nfds++; }
-            int ready = poll(pf, (nfds_t)nfds, 500);
+        while (!g_stop) {
+            struct pollfd pf = { .fd = fd, .events = POLLIN };
+            int ready = poll(&pf, 1, 500);
             if (ready < 0 && errno != EINTR) break;
-            if (ready <= 0) continue;
-            for (int i = 0; i < nfds; i++) {
-                if (!(pf[i].revents & POLLIN)) continue;
-                for (int burst = 0; burst < 64; burst++) {
+            if (ready > 0 && (pf.revents & POLLIN)) {
+                for (int burst = 0; burst < 128; burst++) {
                     struct sockaddr_ll sll;
                     socklen_t sln = sizeof(sll);
-                    ssize_t n = recvfrom(pf[i].fd, buf, PCAP_BUF, MSG_DONTWAIT, (struct sockaddr *)&sll, &sln);
+                    ssize_t n = recvfrom(fd, buf, PCAP_BUF, MSG_DONTWAIT, (struct sockaddr *)&sll, &sln);
                     if (n <= 0) break;
                     int ul = (sll.sll_pkttype == PACKET_OUTGOING) ? 1 : 0;
-                    pcap_handle((const uint8_t *)buf, (int)n, pf[i].fd == fd6, ul);
+                    pcap_handle((const uint8_t *)buf, (int)n, ul);
                 }
             }
+            pcap_publish();
         }
-        if (fd4 >= 0) close(fd4);
-        if (fd6 >= 0) close(fd6);
-        elog("SIP sniffer stopped: pkts %lu, sip %lu", g_pcap_pkts, g_pcap_sip);
+        close(fd);
+        pcap_publish();
+        elog("SIP sniffer stopped: ip %lu, udp %lu, tcp %lu, esp4 %lu, sip %lu (off-port %lu)",
+             l_pcap.ip, l_pcap.udp, l_pcap.tcp, l_pcap.esp4, l_pcap.sip, l_pcap.sip_offport);
         if (!g_stop) lc_wait_ms(backoff);
     }
     free(buf);
@@ -6281,8 +6337,22 @@ static void emit_status_locked(const char *state, int rc) {
            g_dq.stats.dropped, g_dq_lo.stats.dropped);
     jb_add(&j, ",\"decode_epoch_dropped\":%lu,\"decode_coalesced\":%lu",
            g_dq_lo.stats.epoch_dropped + g_latest.epoch_dropped, g_latest.superseded);
-    jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d,\"pcap_pkts\":%lu,\"pcap_sip\":%lu",
-           g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts, g_pcap_pkts, g_pcap_sip);
+    jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d,"
+               "\"pcap_pkts\":%lu,\"pcap_sip\":%lu,\"pcap_ip_pkts\":%lu,\"pcap_udp\":%lu,\"pcap_tcp\":%lu,\"pcap_esp4\":%lu,\"pcap_sip_offport\":%lu",
+           g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts,
+           g_pcap_snap.pkts, g_pcap_snap.sip, g_pcap_snap.ip, g_pcap_snap.udp, g_pcap_snap.tcp,
+           g_pcap_snap.esp4, g_pcap_snap.sip_offport);
+    if (g_pcap_snap.ip) {
+        char ports[200];
+        int pn = 0;
+        for (int i = 0; i < 8; i++) {
+            if (!g_pcap_snap.ports[i].n) continue;
+            pn += snprintf(ports + pn, sizeof(ports) - (size_t)pn, "%s%d:%lu",
+                           pn ? "," : "", g_pcap_snap.ports[i].port, g_pcap_snap.ports[i].n);
+            if (pn >= (int)sizeof(ports) - 40) break;
+        }
+        if (pn) jb_add(&j, ",\"pcap_ports\":\"%s\"", ports);
+    }
     if (g_last_pkt_mono) jb_add(&j, ",\"last_pkt_age_s\":%lld",
                                 (long long)((mono_ms() - g_last_pkt_mono) / 1000));
     if (g_snap_lock_ms > 0) jb_add(&j, ",\"snap_lock_ms\":%lld", g_snap_lock_ms);
