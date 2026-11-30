@@ -159,6 +159,7 @@ int lc_parse_line(const char *line, int samsung_fmt_seen, int *samsung_fmt, stru
         }
         if (!out->cseq_m[0] && out->method[0]) snprintf(out->cseq_m, sizeof(out->cseq_m), "%s", out->method);
         out->kind = LC_SIP_SAMSUNG;
+        out->raw = msg;
         return 1;
     }
 

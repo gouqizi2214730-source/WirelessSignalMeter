@@ -5227,7 +5227,22 @@ static void apply_lc_event(const struct lc_event *e) {
             else jb_add(&j, ",\"method\":\"%s\"", e->method);
             if (e->cseq >= 0) jb_add(&j, ",\"cseq\":\"%ld %s\"", e->cseq, e->cseq_m);
             if (g_uc.active && g_uc.have_sip && !g_uc.ended) jb_add(&j, ",\"call_n\":%d", g_uc.n);
-            jb_emit(&j);
+            if (e->raw && e->raw[0]) {
+                /* The Samsung IMS stack logs the SIP line it is about to send or
+                   has received, on the AP, before any IPSec/TLS protection.
+                   The line is redacted (URIs, numbers, IPs) and rides only in
+                   the live detail tree; the export strips the key. */
+                int json_n = j.n;
+                memcpy(g_signal_json, j.b, (size_t)json_n);
+                json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                                   ",\"decoded_tree_private\":");
+                signal_json_string(&json_n, e->raw);
+                g_signal_json[json_n++] = '}';
+                g_signal_json[json_n] = 0;
+                emit_locked(g_signal_json);
+            } else {
+                jb_emit(&j);
+            }
         }
         uc_sip(e->t_ms, e->tx == 1, e->method, e->code, e->cseq_m, e->cseq);
         g_lc_sip++;
@@ -5431,7 +5446,7 @@ static void *logcat_thread(void *arg) {
    line, because operators pick the P-CSCF port from the network. */
 struct pcap_port_stat { int port; unsigned long n; };
 struct pcap_snapshot {
-    unsigned long pkts, sip, ip, udp, tcp, esp4, sip_offport;
+    unsigned long pkts, sip, ip, ip4, ip6, udp, tcp, esp4, esp6, sip_offport;
     struct pcap_port_stat ports[8];
 };
 static int g_pcap_started;
@@ -5490,12 +5505,42 @@ static void pcap_tcp_cb(const char *text, int len, int ul, void *ctx) {
     pcap_sip_record((const uint8_t *)text, len, ul);
 }
 
+/* Final next-header of an IPv6 packet, following extension headers (0/43/60/
+   51) so an ESP-protected IMS bearer is visible by next header 50 wherever the
+   ESP header sits. Returns -1 when the chain cannot be walked. */
+static int pcap_ipv6_next_header(const uint8_t *p, int n) {
+    if (n < 40) return -1;
+    int nh = p[6];
+    const uint8_t *cur = p + 40;
+    int rem = n - 40;
+    for (int hops = 0; hops < 8; hops++) {
+        if (nh == 6 || nh == 17 || nh == 50) return nh;
+        if (rem < 8) return -1;
+        int hlen;
+        if (nh == 0 || nh == 43 || nh == 60) hlen = (cur[1] + 1) * 8;
+        else if (nh == 51) hlen = (cur[1] + 2) * 4;
+        else return -1;
+        if (hlen < 8 || hlen > rem) return -1;
+        nh = cur[0];
+        cur += hlen;
+        rem -= hlen;
+    }
+    return nh;
+}
+
 static void pcap_handle(const uint8_t *pkt, int n, int ul) {
     if (n < 20) return;
     int ver = pkt[0] >> 4;
     if (ver != 4 && ver != 6) return;             /* not IP */
     l_pcap.ip++;
-    if (ver == 4 && pkt[9] == 50) { l_pcap.esp4++; return; }   /* IPSec: ports invisible */
+    if (ver == 4) {
+        l_pcap.ip4++;
+        if (pkt[9] == 50) { l_pcap.esp4++; return; }   /* IPSec: ports invisible */
+    } else {
+        l_pcap.ip6++;
+        int nh = pcap_ipv6_next_header(pkt, n);
+        if (nh == 50) { l_pcap.esp6++; return; }
+    }
     struct sip_sniff_pkt p;
     int ok = ver == 6 ? sip_sniff_ipv6(pkt, n, &p) : sip_sniff_ipv4(pkt, n, &p);
     if (!ok) return;
@@ -6338,10 +6383,11 @@ static void emit_status_locked(const char *state, int rc) {
     jb_add(&j, ",\"decode_epoch_dropped\":%lu,\"decode_coalesced\":%lu",
            g_dq_lo.stats.epoch_dropped + g_latest.epoch_dropped, g_latest.superseded);
     jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d,"
-               "\"pcap_pkts\":%lu,\"pcap_sip\":%lu,\"pcap_ip_pkts\":%lu,\"pcap_udp\":%lu,\"pcap_tcp\":%lu,\"pcap_esp4\":%lu,\"pcap_sip_offport\":%lu",
+               "\"pcap_pkts\":%lu,\"pcap_sip\":%lu,\"pcap_ip_pkts\":%lu,\"pcap_ip4\":%lu,\"pcap_ip6\":%lu,"
+               "\"pcap_udp\":%lu,\"pcap_tcp\":%lu,\"pcap_esp4\":%lu,\"pcap_esp6\":%lu,\"pcap_sip_offport\":%lu",
            g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts,
-           g_pcap_snap.pkts, g_pcap_snap.sip, g_pcap_snap.ip, g_pcap_snap.udp, g_pcap_snap.tcp,
-           g_pcap_snap.esp4, g_pcap_snap.sip_offport);
+           g_pcap_snap.pkts, g_pcap_snap.sip, g_pcap_snap.ip, g_pcap_snap.ip4, g_pcap_snap.ip6,
+           g_pcap_snap.udp, g_pcap_snap.tcp, g_pcap_snap.esp4, g_pcap_snap.esp6, g_pcap_snap.sip_offport);
     if (g_pcap_snap.ip) {
         char ports[200];
         int pn = 0;
