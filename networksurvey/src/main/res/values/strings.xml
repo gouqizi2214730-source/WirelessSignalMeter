@@ -211,6 +211,8 @@
     <string name="cqt_show_replay">Drive-test replay</string>
     <string name="cqt_show_floor">Floor plan</string>
     <string name="lock_tab_controls">Lock</string>
+    <string name="lock_connection">Lock channel</string>
+    <string name="lock_target_title">Lock target</string>
     <string name="lock_tab_advanced">Advanced</string>
     <string name="road_choose_track">Choose a route</string>
     <string name="road_sim">SIM %1$d</string>

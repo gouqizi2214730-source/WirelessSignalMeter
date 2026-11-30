@@ -180,6 +180,8 @@
     <string name="cqt_show_replay">路测回放</string>
     <string name="cqt_show_floor">平面图</string>
     <string name="lock_tab_controls">锁定</string>
+    <string name="lock_connection">锁定通道</string>
+    <string name="lock_target_title">锁定目标</string>
     <string name="lock_tab_advanced">高级</string>
     <string name="road_choose_track">选择路线</string>
     <string name="road_sim">卡 %1$d</string>
