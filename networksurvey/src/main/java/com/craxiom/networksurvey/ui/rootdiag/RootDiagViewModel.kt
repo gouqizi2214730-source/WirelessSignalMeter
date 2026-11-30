@@ -634,19 +634,34 @@ class RootDiagViewModel internal constructor(
             "sip" -> {
                 /* The same message can arrive as a Samsung logcat summary first
                    and as the full captured record a few milliseconds later.
-                   Keep one row: the full record replaces the summary, and a
-                   summary that lands after the full record is dropped. */
-                val incoming = SipRecordIdentity(value.optString("src"), value.optString("sip_key"))
-                val identities = diagnosticRecords.map { SipRecordIdentity(it.optString("src"), it.optString("sip_key")) }
-                when (val action = SipRecordDedupe.action(identities, incoming)) {
-                    SipRecordDedupe.DROP -> Unit
-                    SipRecordDedupe.APPEND -> {
+                   Keep one row inside a short window: the full record replaces
+                   every matching summary, and a summary that lands after the
+                   full record is dropped. The window and the Call-ID check keep
+                   later calls that reuse the same CSeq apart. */
+                val incoming = SipRecordIdentity(
+                    source = value.optString("src"),
+                    key = value.optString("sip_key"),
+                    callId = value.optString("call_id"),
+                    timeMs = value.optLong("received_elapsed_ms", 0L),
+                )
+                val identities = diagnosticRecords.map {
+                    SipRecordIdentity(
+                        source = it.optString("src"),
+                        key = it.optString("sip_key"),
+                        callId = it.optString("call_id"),
+                        timeMs = it.optLong("received_elapsed_ms", 0L),
+                    )
+                }
+                when (val decision = SipRecordDedupe.decide(identities, incoming)) {
+                    SipRecordDecision.Drop -> Unit
+                    SipRecordDecision.Append -> {
                         if (diagnosticRecords.size == MAX_DIAGNOSTIC_MESSAGES) diagnosticRecords.removeFirst()
                         diagnosticRecords.addLast(value)
                     }
-                    else -> {
+                    is SipRecordDecision.Replace -> {
                         val replaced = diagnosticRecords.toMutableList()
-                        replaced[action] = value
+                        replaced[decision.indices.first()] = value
+                        for (index in decision.indices.drop(1).sortedDescending()) replaced.removeAt(index)
                         diagnosticRecords.clear()
                         diagnosticRecords.addAll(replaced)
                     }

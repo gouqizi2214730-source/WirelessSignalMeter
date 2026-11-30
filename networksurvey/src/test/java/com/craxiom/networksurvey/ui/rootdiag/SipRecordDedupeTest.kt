@@ -1,56 +1,94 @@
 package com.craxiom.networksurvey.ui.rootdiag
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 列表层 SIP 跨源去重：logcat 摘要先到、抓包后到（以及反过来）都必须只留一行完整记录。
+ * 列表层 SIP 跨源去重：logcat 摘要先到、抓包后到（以及反过来）都必须只留一行完整记录；
+ * 合并必须限制在 3 秒窗口内，Call-ID 双方都有时必须一致。
  */
 class SipRecordDedupeTest {
 
-    private fun list(vararg entries: Pair<String, String>) =
-        entries.map { SipRecordIdentity(it.first, it.second) }
+    private fun id(src: String, key: String, t: Long = 1_000L, call: String = "") =
+        SipRecordIdentity(src, key, call, t)
 
     @Test
-    fun `first record appends`() {
-        assertEquals(SipRecordDedupe.APPEND, SipRecordDedupe.action(emptyList(), SipRecordIdentity("logcat", "a1b2c3d4")))
+    fun firstRecordAppends() {
+        val decision = SipRecordDedupe.decide(emptyList(), id("logcat", "a1b2", 1_000))
+        assertEquals(SipRecordDecision.Append, decision)
     }
 
     @Test
-    fun `pcap replaces earlier logcat summary at its position`() {
-        val existing = list("status" to "", "logcat" to "a1b2c3d4", "rrc" to "")
-        assertEquals(1, SipRecordDedupe.action(existing, SipRecordIdentity("pcap", "a1b2c3d4")))
+    fun pcapReplacesEveryMatchingSummary() {
+        val existing = listOf(
+            id("status", "", 900),
+            id("logcat", "a1b2", 1_000),
+            id("logcat", "a1b2", 1_050),
+            id("rrc", "", 1_100),
+        )
+        val decision = SipRecordDedupe.decide(existing, id("pcap", "a1b2", 1_020))
+        assertTrue(decision is SipRecordDecision.Replace)
+        assertEquals(listOf(1, 2), (decision as SipRecordDecision.Replace).indices)
     }
 
     @Test
-    fun `pcap appends when no summary matches`() {
-        val existing = list("logcat" to "11111111")
-        assertEquals(SipRecordDedupe.APPEND, SipRecordDedupe.action(existing, SipRecordIdentity("pcap", "22222222")))
+    fun pcapAppendsWhenNoSummaryMatches() {
+        val existing = listOf(id("logcat", "1111", 1_000))
+        assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("pcap", "2222", 1_010)))
     }
 
     @Test
-    fun `summary after full record is dropped`() {
-        val existing = list("pcap" to "a1b2c3d4")
-        assertEquals(SipRecordDedupe.DROP, SipRecordDedupe.action(existing, SipRecordIdentity("logcat", "a1b2c3d4")))
+    fun summaryAfterFullRecordIsDropped() {
+        val existing = listOf(id("pcap", "a1b2", 1_000))
+        assertEquals(SipRecordDecision.Drop, SipRecordDedupe.decide(existing, id("logcat", "a1b2", 1_020)))
     }
 
     @Test
-    fun `different messages are kept`() {
-        val existing = list("pcap" to "a1b2c3d4")
-        assertEquals(SipRecordDedupe.APPEND, SipRecordDedupe.action(existing, SipRecordIdentity("pcap", "deadbeef")))
-        assertEquals(SipRecordDedupe.APPEND, SipRecordDedupe.action(existing, SipRecordIdentity("logcat", "deadbeef")))
+    fun sameKeyOutsideWindowIsANewMessage() {
+        val existing = listOf(id("pcap", "a1b2", 1_000))
+        // 10 s later: a later call reuses CSeq 1 INVITE, must not be dropped.
+        assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("logcat", "a1b2", 11_000)))
+        assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("pcap", "a1b2", 11_000)))
     }
 
     @Test
-    fun `records without a key are never merged`() {
-        val existing = list("logcat" to "")
-        assertEquals(SipRecordDedupe.APPEND, SipRecordDedupe.action(existing, SipRecordIdentity("pcap", "")))
-        assertEquals(SipRecordDedupe.APPEND, SipRecordDedupe.action(existing, SipRecordIdentity("logcat", "")))
+    fun oldSummaryIsNotReplacedByALaterCall() {
+        val existing = listOf(id("logcat", "a1b2", 1_000))
+        // 10 s later the capture of another call must not overwrite the old row.
+        assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("pcap", "a1b2", 11_000)))
     }
 
     @Test
-    fun `only the first matching summary is replaced`() {
-        val existing = list("logcat" to "aaaa", "logcat" to "aaaa")
-        assertEquals(0, SipRecordDedupe.action(existing, SipRecordIdentity("pcap", "aaaa")))
+    fun callIdMustAgreeWhenBothAreKnown() {
+        val existing = listOf(id("pcap", "a1b2", 1_000, call = "11111111"))
+        assertEquals(
+            SipRecordDecision.Append,
+            SipRecordDedupe.decide(existing, id("logcat", "a1b2", 1_010, call = "22222222")),
+        )
+        assertEquals(
+            SipRecordDecision.Drop,
+            SipRecordDedupe.decide(existing, id("logcat", "a1b2", 1_010, call = "11111111")),
+        )
+    }
+
+    @Test
+    fun missingCallIdIsAWildcard() {
+        val existing = listOf(id("pcap", "a1b2", 1_000, call = "11111111"))
+        assertEquals(SipRecordDecision.Drop, SipRecordDedupe.decide(existing, id("logcat", "a1b2", 1_010)))
+    }
+
+    @Test
+    fun recordsWithoutAKeyAreNeverMerged() {
+        val existing = listOf(id("logcat", "", 1_000))
+        assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("pcap", "", 1_010)))
+        assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("logcat", "", 1_010)))
+    }
+
+    @Test
+    fun onlySummariesAreReplacedNotOtherRecords() {
+        val existing = listOf(id("pcap", "a1b2", 1_000), id("status", "", 1_010))
+        // A second capture of the same message must not remove unrelated rows.
+        assertEquals(SipRecordDecision.Append, SipRecordDedupe.decide(existing, id("pcap", "a1b2", 1_020)))
     }
 }

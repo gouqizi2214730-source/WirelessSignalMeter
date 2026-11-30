@@ -1,33 +1,63 @@
 package com.craxiom.networksurvey.ui.rootdiag
 
+import kotlin.math.abs
+
 /**
  * SIP 记录跨源去重（纯逻辑，可单测）。
  *
  * 同一个 SIP 消息可能来自两条通路：
- *  - 抓包（`src = pcap`）：完整报文，带 `sip_key`；
+ *  - 抓包（`src = pcap`）：完整报文，带 `sip_key` 与 `call_id`；
  *  - Samsung logcat 摘要（`src = logcat`）：只有请求行/CSeq，同样带 `sip_key`。
  *
- * 到达顺序不确定：logcat 通常早十几毫秒，抓包随后。因此列表层的规则是：
- *  - 抓包记录到达时，若列表里已有同 key 的 logcat 摘要，**原位替换**；
- *  - logcat 摘要到达时，若列表里已有同 key 的抓包记录，**丢弃摘要**；
- *  - key 缺失（旧日志/未知来源）一律按新记录追加，不做猜测。
+ * 到达顺序不确定：logcat 通常早十几毫秒，抓包随后。合并必须限制在
+ * [WINDOW_MS] 窗口内，否则后续呼叫复用同一 (方向/方法/CSeq) 时，
+ * 旧记录会让新消息被误丢或误替换。Call-ID 双方都有时必须一致。
  */
-internal data class SipRecordIdentity(val source: String, val key: String)
+internal data class SipRecordIdentity(
+    val source: String,
+    val key: String,
+    val callId: String = "",
+    val timeMs: Long = 0L,
+)
+
+internal sealed interface SipRecordDecision {
+    /** 作为新行追加。 */
+    data object Append : SipRecordDecision
+
+    /** 已有同 key 的完整记录，丢弃这条摘要。 */
+    data object Drop : SipRecordDecision
+
+    /** 用完整记录替换这些下标（第一个原位替换，其余删除）。 */
+    data class Replace(val indices: List<Int>) : SipRecordDecision
+}
 
 internal object SipRecordDedupe {
-    const val APPEND = -1
-    const val DROP = -2
+    const val WINDOW_MS = 3_000L
 
-    /**
-     * @return [APPEND] 追加；[DROP] 丢弃；>= 0 表示用新记录替换该下标的旧记录。
-     */
-    fun action(existing: List<SipRecordIdentity>, incoming: SipRecordIdentity): Int {
-        if (incoming.key.isBlank()) return APPEND
-        if (incoming.source == "pcap") {
-            val index = existing.indexOfFirst { it.key == incoming.key && it.source == "logcat" }
-            return if (index >= 0) index else APPEND
+    fun decide(
+        existing: List<SipRecordIdentity>,
+        incoming: SipRecordIdentity,
+        windowMs: Long = WINDOW_MS,
+    ): SipRecordDecision {
+        if (incoming.key.isBlank()) return SipRecordDecision.Append
+        val candidates = existing.indices.filter { i ->
+            val row = existing[i]
+            row.key == incoming.key &&
+                abs(row.timeMs - incoming.timeMs) <= windowMs &&
+                callIdCompatible(row.callId, incoming.callId)
         }
-        if (existing.any { it.key == incoming.key && it.source == "pcap" }) return DROP
-        return APPEND
+        if (candidates.isEmpty()) return SipRecordDecision.Append
+        if (incoming.source == "pcap") {
+            val summaries = candidates.filter { existing[it].source == "logcat" }
+            return if (summaries.isEmpty()) SipRecordDecision.Append else SipRecordDecision.Replace(summaries)
+        }
+        return if (candidates.any { existing[it].source == "pcap" }) {
+            SipRecordDecision.Drop
+        } else {
+            SipRecordDecision.Append
+        }
     }
+
+    private fun callIdCompatible(a: String, b: String): Boolean =
+        a.isBlank() || b.isBlank() || a == b
 }

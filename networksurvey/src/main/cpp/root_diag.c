@@ -5234,6 +5234,7 @@ static void apply_lc_event(const struct lc_event *e) {
             struct jb j; jb_init(&j, "sip");
             jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\",\"sip_key\":\"%08x\"",
                    e->tx ? "UL" : "DL", sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m));
+            if (e->call_hash) jb_add(&j, ",\"call_id\":\"%08x\"", e->call_hash);
             if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
             else jb_add(&j, ",\"method\":\"%s\"", e->method);
             if (e->cseq >= 0) jb_add(&j, ",\"cseq\":\"%ld %s\"", e->cseq, e->cseq_m);
