@@ -205,13 +205,9 @@ internal fun DiagRecord.title(): String = data.optString("display_msg").ifBlank 
     data.optString("event").ifBlank {
         data.optString("method").ifBlank {
             if (type == "sip") {
-                val status = data.optInt("status", -1)
-                val reason = data.optString("reason")
-                when {
-                    status >= 0 && reason.isNotBlank() -> "SIP $status $reason"
-                    status >= 0 -> "SIP $status"
-                    else -> recordNames[type] ?: type
-                }
+                /* L3 event name in the drive-test vocabulary: IMS_SIP_<METHOD>->Request
+                   for a request, IMS_SIP_<METHOD>-><Outcome> for its responses. */
+                SipEventName.eventName(data)
             } else if (type == "rrc" && data.optString("ch") !in setOf("", "?")) data.optString("ch")
             else recordNames[type] ?: type
         }
@@ -471,7 +467,12 @@ private fun DiagRecord.signalingInfo(protocol: String): String {
        captured datagram, and the source says which pipeline produced the row. */
     if (type == "sip") {
         val parts = mutableListOf<String>()
-        data.optString("cseq").takeIf { it.isNotBlank() }?.let { parts.add("CSeq $it") }
+        val cseqMethod = data.optString("cseq")
+        val cseqNum = data.optLong("cseq_num", -1)
+        when {
+            cseqNum >= 0 && cseqMethod.isNotBlank() -> parts.add("CSeq $cseqNum $cseqMethod")
+            cseqMethod.isNotBlank() -> parts.add("CSeq $cseqMethod")
+        }
         data.optInt("len", -1).takeIf { it > 0 }?.let { parts.add("$it B") }
         when (val src = data.optString("src")) {
             "pcap" -> parts.add("抓包")
