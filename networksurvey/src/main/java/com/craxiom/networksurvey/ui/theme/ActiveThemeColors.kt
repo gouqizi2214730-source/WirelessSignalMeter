@@ -1,6 +1,7 @@
 package com.craxiom.networksurvey.ui.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 
 /**
  * 全局当前生效主题色桥。
@@ -45,5 +46,5 @@ object ActiveThemeColors {
 
     /** Compose [Color] 转 ARGB int（用于原生 View 的 setColor）。 */
     @JvmStatic
-    fun toArgb(color: Color): Int = (color.value.toLong() and 0xFFFFFFFFL).toInt()
+    fun toArgb(color: Color): Int = color.toArgb()
 }

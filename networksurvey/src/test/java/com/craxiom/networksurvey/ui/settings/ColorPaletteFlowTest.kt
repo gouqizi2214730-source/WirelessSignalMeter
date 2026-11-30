@@ -27,6 +27,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.sp
 import androidx.preference.PreferenceManager
 import com.craxiom.networksurvey.R
+import com.craxiom.networksurvey.ui.theme.ActiveThemeColors
 import com.craxiom.networksurvey.ui.theme.NsTheme
 import com.craxiom.networksurvey.util.ThemePref
 import kotlinx.coroutines.CoroutineScope
@@ -79,16 +80,26 @@ class ColorPaletteFlowTest {
         var primary = Color.Unspecified
         var miuixPrimary = Color.Unspecified
         var background = Color.Unspecified
+        var card = Color.Unspecified
+        var miuixCard = Color.Unspecified
+        var outline = Color.Unspecified
+        var selection = Color.Unspecified
+        var miuixSelection = Color.Unspecified
         fun newView() = ComposeView(activity).apply {
             setParentCompositionContext(recomposer)
             setContent {
                 NsTheme {
                     val scheme = MaterialTheme.colorScheme
-                    val currentPrimary = MiuixTheme.colorScheme.primary
+                    val miuixScheme = MiuixTheme.colorScheme
                     SideEffect {
                         primary = scheme.primary
-                        miuixPrimary = currentPrimary
+                        miuixPrimary = miuixScheme.primary
                         background = scheme.background
+                        card = scheme.surfaceContainer
+                        miuixCard = miuixScheme.surfaceContainer
+                        outline = scheme.outline
+                        selection = scheme.secondaryContainer
+                        miuixSelection = miuixScheme.secondaryContainer
                     }
                     ColorPaletteScreen({})
                 }
@@ -100,6 +111,10 @@ class ColorPaletteFlowTest {
             settleTheme()
             assertFalse(ThemePref.isMonet(context))
             val originalPrimary = primary
+            val originalBackground = background
+            val originalCard = card
+            val originalOutline = outline
+            capture(activity, "palette-default-light")
             click(view, "跟随系统壁纸")
             settleTheme()
             assertTrue(ThemePref.isMonet(context))
@@ -113,6 +128,22 @@ class ColorPaletteFlowTest {
             assertNotEquals("Miuix did not apply the new seed", originalPrimary, miuixPrimary)
             assertNotEquals("Preset did not replace the wallpaper accent", wallpaperPrimary, miuixPrimary)
             assertEquals("Material did not receive the new Miuix accent", miuixPrimary, primary)
+            assertNotEquals("Page background did not follow the palette", originalBackground, background)
+            assertNotEquals("Card background did not follow the palette", originalCard, card)
+            assertNotEquals("Outlines did not follow the palette", originalOutline, outline)
+            assertEquals("Material cards did not receive the Miuix palette", miuixCard, card)
+            assertEquals("Material selections did not receive the Miuix palette", miuixSelection, selection)
+            assertEquals(background.toArgb(), ActiveThemeColors.background)
+            assertEquals(card.toArgb(), ActiveThemeColors.surfaceContainer)
+            val greenBackground = background
+            val greenCard = card
+            click(view, "紫色")
+            settleTheme()
+            assertNotEquals("Changing presets did not update page surfaces", greenBackground, background)
+            assertNotEquals("Changing presets did not update card surfaces", greenCard, card)
+            capture(activity, "palette-purple-light")
+            click(view, "绿色")
+            settleTheme()
             click(view, "\u914d\u8272\u98ce\u683c")
             settleTheme()
             click(view, "Vibrant")
@@ -124,10 +155,13 @@ class ColorPaletteFlowTest {
             settleTheme()
             assertEquals("SPEC_2025", ThemePref.getColorSpec(context))
             val lightBackground = background
+            val lightCard = card
             click(view, "深色")
             settleTheme()
             assertEquals(ThemePref.MODE_DARK, ThemePref.get(context))
             assertNotEquals(lightBackground, background)
+            assertNotEquals(lightCard, card)
+            assertEquals(miuixCard, card)
             capture(activity, "palette-green-dark")
             click(view, "纯黑背景")
             settleTheme()
