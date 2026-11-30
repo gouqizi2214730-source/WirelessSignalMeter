@@ -10,7 +10,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Switch
@@ -86,8 +85,6 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var showSaved by rememberSaveable { mutableStateOf(false) }
     var showNodes by rememberSaveable { mutableStateOf(false) }
     var nodes by remember { mutableStateOf(emptyList<SpeedNode>()) }
-    var nodeLoading by remember { mutableStateOf(false) }
-    var nodeError by remember { mutableStateOf("") }
     var browser by remember { mutableStateOf<ServerBrowser?>(null) }
     var entries by remember { mutableStateOf(emptyList<SpeedEntry>()) }
     var browsing by remember { mutableStateOf(false) }
@@ -135,17 +132,6 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(message) {
         message?.let { snackbar.showSnackbar(it); message = null }
-    }
-
-    fun refreshNodes() {
-        if (nodeLoading) return
-        nodeLoading = true
-        nodeError = ""
-        SpeedNodeRepository.fetch(context) { response ->
-            nodeLoading = false
-            if (response.nodes.isNotEmpty()) nodes = response.nodes
-            else nodeError = if (nodes.isEmpty()) "节点列表暂不可用" else "显示上次获取的节点"
-        }
     }
 
     fun browse(target: ServerBrowser) {
@@ -355,7 +341,9 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 item("server") {
                     SpeedPanel("测速服务器", icon = R.drawable.ic_cloud_connection) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(onClick = { showNodes = true; refreshNodes() }, enabled = !busy && loaded) { Text("预设节点") }
+                            if (nodes.isNotEmpty()) {
+                                FilledTonalButton(onClick = { showNodes = true }, enabled = !busy && loaded) { Text("预设节点") }
+                            }
                             OutlinedButton(onClick = { showSaved = true }, enabled = !busy && loaded) { Text("已保存") }
                         }
                         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
@@ -462,13 +450,8 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
         show = showNodes,
         title = "预设测速节点",
         onDismissRequest = { showNodes = false },
-        endAction = {
-            IconButton(onClick = ::refreshNodes, enabled = !nodeLoading) { Icon(Icons.Rounded.Refresh, "刷新节点") }
-        },
     ) {
         Column(Modifier.fillMaxWidth()) {
-            if (nodeLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (nodeError.isNotEmpty()) Text(nodeError, Modifier.padding(vertical = 8.dp), color = colors.onSurfaceVariant)
             LazyColumn(Modifier.heightIn(max = 420.dp)) {
                 items(nodes) { node ->
                     TextButton(
