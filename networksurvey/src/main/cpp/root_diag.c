@@ -28,6 +28,10 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <arpa/inet.h>
+#include "sip_sniff.h"
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -4582,6 +4586,18 @@ static void parse_nr_b883(const uint8_t *b, int n) {
    Summary fields never carry URIs, numbers, identities or IP addresses; Call-ID is a 32-bit hash.
    The private detail tree is retained only in the live signaling view and removed from diagnostics exports. */
 static uint32_t fnv1a(const char *p, int n) { uint32_t h = 2166136261u; for (int i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 16777619u; } return h; }
+
+/* SIP records already emitted, so the Samsung logcat summary does not duplicate
+   a pcap record of the same message. The old rule suppressed every logcat line
+   for 10 s once the sniffer had produced any SIP, which silently dropped
+   INVITE/200/BYE whenever the capture path missed one (cross-packet
+   reassembly gaps, packet loss); with ESP unwrapping working this became easy
+   to hit. Dedup is per message now and lives in sip_sniff.h so it is unit
+   tested. All timestamps come from mono_ms() (CLOCK_MONOTONIC): mixing it with
+   now_ms() made the window dead. pcap records always go out, so nothing is
+   ever lost. */
+static struct sip_dup_table g_sip_dup;
+
 static int is_hexc(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 /* copy a short free-text field with identifiers removed and JSON-unsafe chars replaced */
 static void redact(const char *in, int n, char *out, int cap) {
@@ -4769,21 +4785,20 @@ static void ims_rrc_hook(int nr, const char *msg) {
     }
 }
 static void uc_sip(int64_t t, int tx, const char *method, int code, const char *cseq_m, long cseq);
-static void parse_ims_sip(const uint8_t *b, int n) {
-    if (n < 16) return;
-    layout_seen(0x156E, b[0], b, n < 16 ? n : 16);   /* header only: never dump SIP text into JSON */
-    if (b[0] != 1) { unknown_layout(0x156E, b[0], b, 4, "version"); return; }
-    int dir = b[1], has_sdp = b[2], cil = b[3], sl = rd16(b + 6), mtype = rd16(b + 8), status = rd16(b + 10);
-    if (16 + cil + sl > n || dir > 1) { unknown_layout(0x156E, b[0], b, 4, "length"); return; }
-    const char *cid = (const char *)b + 16; int cidn = cil; while (cidn > 0 && !cid[cidn - 1]) cidn--;
-    if (sl > 16384) return;
-    char text[16385];
-    memcpy(text, b + 16 + cil, (size_t)sl);
-    text[sl] = 0;
-    const char *t = text;
-    int tn = sl;
-    while (tn > 0 && !t[tn - 1]) tn--;
-    uint32_t h = fnv1a(cid, cidn);
+/* Shared SIP text decoder. The DIAG 0x156E path and the AF_PACKET sniffing
+   thread both land here, so both sources emit one record schema, drive the
+   same registration/call state machine and keep the same privacy rules:
+   decoded_tree_private is for the live view only and is stripped at export
+   time (see excludedDiagnosticKeys in RootDiagViewModel.kt), and the Call-ID
+   is reduced to a 32-bit hash before it reaches any JSON. */
+static int sip_addr_known(const struct sip_sniff_addr *addr) {
+    for (int i = 0; i < (addr->v6 ? 16 : 4); i++) if (addr->b[i]) return 1;
+    return 0;
+}
+
+static void sip_apply(const char *t, int tn, int dir, int has_sdp, uint32_t h,
+                      int mtype, int hdr_status, const char *src,
+                      const struct sip_sniff_pkt *transport) {
     int e = 0; while (e < tn && t[e] != '\r' && t[e] != '\n') e++;
     char method[24] = "", reason[64] = "", cseqm[24] = "", rsn[96] = "", codec[32] = "", pani[32] = "";
     int code = 0, video = 0, expires = -1;
@@ -4832,9 +4847,22 @@ static void parse_ims_sip(const uint8_t *b, int n) {
     }
     if (has_sdp || strstr(t, "application/sdp")) sdp_codec(t, tn, codec, sizeof(codec), &video);
     struct jb j; jb_init(&j, "sip");
-    jb_add(&j, ",\"src\":\"0x156E\",\"dir\":\"%s\",\"call_id\":\"%08x\",\"len\":%d,\"msg_type\":%d", dir ? "UL" : "DL", h, tn, mtype);
+    jb_add(&j, ",\"src\":\"%s\",\"dir\":\"%s\",\"call_id\":\"%08x\",\"len\":%d,\"sip_key\":\"%08x\"",
+           src, dir ? "UL" : "DL", h, tn, sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm));
+    if (transport) {
+        char source[INET6_ADDRSTRLEN] = "", destination[INET6_ADDRSTRLEN] = "";
+        if (sip_addr_known(&transport->src))
+            inet_ntop(transport->src.v6 ? AF_INET6 : AF_INET, transport->src.b, source, sizeof(source));
+        if (sip_addr_known(&transport->dst))
+            inet_ntop(transport->dst.v6 ? AF_INET6 : AF_INET, transport->dst.b, destination, sizeof(destination));
+        jb_add(&j, ",\"transport\":\"%s\",\"src_port\":%d,\"dst_port\":%d",
+               transport->proto == 6 ? "TCP" : "UDP", transport->sport, transport->dport);
+        if (source[0]) jb_add(&j, ",\"src_ip\":\"%s\"", source);
+        if (destination[0]) jb_add(&j, ",\"dst_ip\":\"%s\"", destination);
+    }
+    if (mtype > 0) jb_add(&j, ",\"msg_type\":%d", mtype);
     if (code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", code, reason); else jb_add(&j, ",\"method\":\"%s\"", method);
-    if (status && !code) jb_add(&j, ",\"hdr_status\":%d", status);
+    if (hdr_status && !code) jb_add(&j, ",\"hdr_status\":%d", hdr_status);
     if (cseqm[0]) jb_add(&j, ",\"cseq\":\"%s\"", cseqm);
     if (cseqn >= 0) jb_add(&j, ",\"cseq_num\":%ld", cseqn);
     if (max_forwards >= 0) jb_i(&j, "max_forwards", max_forwards);
@@ -4853,8 +4881,8 @@ static void parse_ims_sip(const uint8_t *b, int n) {
     g_signal_json[json_n++] = '}';
     g_signal_json[json_n] = 0;
     emit_locked(g_signal_json);
+    sip_dup_note(&g_sip_dup, sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm), h, mono_ms());
     uc_sip(ev_ms(), dir == 1, method, code, cseqm, cseqn);
-    g_diag_ims_pkts++;
 
     int64_t now = mono_ms();
     /* registration */
@@ -4930,6 +4958,25 @@ static void parse_ims_sip(const uint8_t *b, int n) {
         ims_event(c, abn ? "call_drop" : "call_end", ex);
         ims_state_emit("end");
     }
+}
+/* DIAG 0x156E v1: binary header + call_id + SIP text; delegates the text to
+   the shared decoder so pcap and DIAG records stay byte-identical in schema. */
+static void parse_ims_sip(const uint8_t *b, int n) {
+    if (n < 16) return;
+    layout_seen(0x156E, b[0], b, n < 16 ? n : 16);   /* header only: never dump SIP text into JSON */
+    if (b[0] != 1) { unknown_layout(0x156E, b[0], b, 4, "version"); return; }
+    int dir = b[1], has_sdp = b[2], cil = b[3], sl = rd16(b + 6), mtype = rd16(b + 8), status = rd16(b + 10);
+    if (16 + cil + sl > n || dir > 1) { unknown_layout(0x156E, b[0], b, 4, "length"); return; }
+    const char *cid = (const char *)b + 16; int cidn = cil;
+    while (cidn > 0 && !cid[cidn - 1]) cidn--;
+    if (sl > 16384) return;
+    char text[16385];
+    memcpy(text, b + 16 + cil, (size_t)sl);
+    text[sl] = 0;
+    int tn = sl;
+    while (tn > 0 && !text[tn - 1]) tn--;
+    sip_apply(text, tn, dir, has_sdp, fnv1a(cid, cidn), mtype, status, "0x156E", NULL);
+    g_diag_ims_pkts++;
 }
 /* length-prefixed (u8) string inside an IMS log; returns new pos or -1 */
 static int ims_lpstr(const uint8_t *b, int n, int p, const char **s, int *sl) {
@@ -5193,13 +5240,40 @@ static void apply_lc_event(const struct lc_event *e) {
     if (!e) return;
     switch (e->kind) {
     case LC_SIP_SAMSUNG: {
-        struct jb j; jb_init(&j, "sip");
-        jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\"", e->tx ? "UL" : "DL");
-        if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
-        else jb_add(&j, ",\"method\":\"%s\"", e->method);
-        if (e->cseq >= 0) jb_add(&j, ",\"cseq\":\"%ld %s\"", e->cseq, e->cseq_m);
-        if (g_uc.active && g_uc.have_sip && !g_uc.ended) jb_add(&j, ",\"call_n\":%d", g_uc.n);
-        jb_emit(&j);
+        int64_t msg_t = mono_ms();
+        uint32_t key = sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m);
+        if (!sip_dup_has(&g_sip_dup, key, e->call_hash, msg_t, 3000)) {
+            struct jb j; jb_init(&j, "sip");
+            jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\",\"sip_key\":\"%08x\"",
+                   e->tx ? "UL" : "DL", sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m));
+            if (e->call_hash) jb_add(&j, ",\"call_id\":\"%08x\"", e->call_hash);
+            if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
+            else jb_add(&j, ",\"method\":\"%s\"", e->method);
+            if (e->cseq >= 0) jb_add(&j, ",\"cseq\":\"%ld %s\"", e->cseq, e->cseq_m);
+            if (g_uc.active && g_uc.have_sip && !g_uc.ended) jb_add(&j, ",\"call_n\":%d", g_uc.n);
+            if (e->raw && e->raw[0]) {
+                /* The Samsung IMS stack logs the SIP line it is about to send or
+                   has received, on the AP, before any IPSec/TLS protection.
+                   decoded_tree_private carries the redacted line for the live
+                   detail view; sip_text is the same line with the Call-ID
+                   hashed, safe for the journal and the export. */
+                char exportable[4200];
+                sip_export_text(e->raw, exportable, sizeof(exportable));
+                int json_n = j.n;
+                memcpy(g_signal_json, j.b, (size_t)json_n);
+                json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                                   ",\"sip_text\":");
+                signal_json_string(&json_n, exportable);
+                json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                                   ",\"decoded_tree_private\":");
+                signal_json_string(&json_n, e->raw);
+                g_signal_json[json_n++] = '}';
+                g_signal_json[json_n] = 0;
+                emit_locked(g_signal_json);
+            } else {
+                jb_emit(&j);
+            }
+        }
         uc_sip(e->t_ms, e->tx == 1, e->method, e->code, e->cseq_m, e->cseq);
         g_lc_sip++;
         break;
@@ -5377,6 +5451,288 @@ static void *logcat_thread(void *arg) {
         if (backoff < 30000) backoff *= 2;
     }
     return NULL;
+}
+
+/* --- AF_PACKET SIP sniffer ------------------------------------------ */
+/* Samsung's IMS stack runs on the AP: SIP leaves the phone as plain UDP/TCP
+   datagrams on the IMS PDN and never shows up as DIAG log code 0x156E. That was
+   verified twice on an SM-S9370 QMDL (run6 and run10: real VoNR/EPS-fallback
+   calls, 0x156E subscribed in the mask, zero packets). Cellular-Pro reads the
+   same datagrams with a renamed tcpdump (dcidaemon, libpcap 1.9.0); the
+   collector already runs as root, so it sniffs port 5060 itself instead of
+   shipping a capture binary. Records go through the same sip_apply() as the
+   DIAG path, so the live detail view, the export redaction and the
+   registration/call state machine behave identically for both sources.
+   TCP streams are reassembled by Content-Length (see sip_sniff.h). */
+#define PCAP_BUF 65536
+
+/* Counters live in the sniffer thread and are published once a second under
+   g_mu, so the status line never races with packet processing. The first
+   version bound ETH_P_IP/ETH_P_IPV6 on the packet socket and saw zero packets:
+   rmnet data devices are RAWIP, they have no ethertype, so the kernel delivers
+   nothing to an ETH_P_IP socket. It now binds ETH_P_ALL and sorts v4/v6 by the
+   version nibble, which is what tcpdump does on the same devices. SIP is also
+   accepted on a non-5060 port when the first line is a SIP request/status
+   line, because operators pick the P-CSCF port from the network. */
+struct pcap_port_stat { int port; unsigned long n; };
+struct pcap_snapshot {
+    unsigned long pkts, sip, ip, ip4, ip6, udp, tcp, esp, esp4, esp6, esp_null, sip_offport;
+    struct pcap_port_stat ports[8];
+};
+static int g_pcap_started;
+static pthread_t g_pcap_th;
+static struct pcap_snapshot g_pcap_snap;   /* published under g_mu */
+static struct pcap_snapshot l_pcap;        /* owned by the sniffer thread */
+static struct sip_tcp_flow g_pcap_tcp[SIP_TCP_FLOWS];
+
+static void pcap_port_note(int port) {
+    if (port <= 0) return;
+    for (int i = 0; i < 8; i++)
+        if (l_pcap.ports[i].n && l_pcap.ports[i].port == port) { l_pcap.ports[i].n++; return; }
+    int slot = -1;
+    unsigned long min = ~0UL;
+    for (int i = 0; i < 8; i++) {
+        if (!l_pcap.ports[i].n) { slot = i; break; }
+        if (l_pcap.ports[i].n < min) { min = l_pcap.ports[i].n; slot = i; }
+    }
+    if (slot >= 0) { l_pcap.ports[slot].port = port; l_pcap.ports[slot].n = 1; }
+}
+
+static void pcap_publish(void) {
+    pthread_mutex_lock(&g_mu);
+    g_pcap_snap = l_pcap;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void pcap_sip_record(const uint8_t *raw, int len, int ul,
+                            const struct sip_sniff_pkt *transport) {
+    if (len <= 0 || len > 16384) return;   /* same cap as the 0x156E path */
+    char text[16385];
+    memcpy(text, raw, (size_t)len);
+    text[len] = 0;
+    if (!sip_sniff_is_sip(text, len)) return;
+    /* Same FNV1a over the Call-ID value as the 0x156E path, so both sources
+       join the same call record when both are available. */
+    uint32_t h = 0;
+    const char *v;
+    int vl = sip_hdr(text, len, "Call-ID", "i", &v);
+    if (vl > 0) {
+        int n = 0;
+        while (n < vl && v[n] != '\r' && v[n] != '\n' && v[n] != ' ' && v[n] != ';') n++;
+        h = fnv1a(v, n);
+    }
+    int has_sdp = 0;
+    for (int i = 0; i + 3 < len; i++)
+        if (text[i] == 'm' && text[i + 1] == '=' && (text[i + 2] == 'a' || text[i + 2] == 'v')) { has_sdp = 1; break; }
+    pthread_mutex_lock(&g_mu);
+    sip_apply(text, len, ul ? 1 : 0, has_sdp, h, 0, 0, "pcap", transport);
+    pthread_mutex_unlock(&g_mu);
+    l_pcap.sip++;
+}
+
+static void pcap_tcp_cb(const char *text, int len, int ul, void *ctx) {
+    pcap_sip_record((const uint8_t *)text, len, ul,
+                    (const struct sip_sniff_pkt *)ctx);
+}
+
+/* Final next-header of an IPv6 packet, following extension headers (0/43/60/
+   51) so an ESP-protected IMS bearer is visible by next header 50 wherever the
+   ESP header sits. Returns -1 when the chain cannot be walked. */
+/* Returns the IPv6 L4 offset and protocol number, walking the extension-header
+   chain (0/43/60, AH 51); fragments are rejected. -1 when the chain is broken. */
+static int pcap_ipv6_l4(const uint8_t *p, int n, int *nh_out) {
+    if (n < 40) return -1;
+    int nh = p[6];
+    int off = 40;
+    int rem = n - 40;
+    for (int hops = 0; hops < 8; hops++) {
+        if (nh == 6 || nh == 17 || nh == 50) break;
+        if (nh == 44 || rem < 8) return -1;
+        int hlen;
+        if (nh == 0 || nh == 43 || nh == 60) hlen = (p[off + 1] + 1) * 8;
+        else if (nh == 51) hlen = (p[off + 1] + 2) * 4;
+        else return -1;
+        if (hlen < 8 || hlen > rem) return -1;
+        nh = p[off];
+        off += hlen;
+        rem -= hlen;
+    }
+    *nh_out = nh;
+    return off;
+}
+
+/* One IMS signalling datagram/segment. UDP is a whole message; TCP goes to the
+   reassembler. Off-port traffic is accepted when the first line is a SIP
+   request/status line (UDP) or the connection adopts on its first segment
+   (TCP, see sip_tcp_feed). */
+static void pcap_sip_handle(struct sip_sniff_pkt *p, int trusted, int ul) {
+    /* sip_tcp_feed selects its per-direction stream slot from p->ul. Keep the
+       AF_PACKET direction on the parsed packet before handing off TCP data. */
+    p->ul = ul ? 1 : 0;
+    int hit = sip_sniff_port_hit(p);
+    if (p->proto == 17) {
+        l_pcap.udp++;
+        pcap_port_note(p->dport);
+        if (hit) {
+            l_pcap.pkts++;
+            pcap_sip_record(p->payload, p->payload_len, ul, p);
+        } else if (sip_sniff_is_sip((const char *)p->payload, p->payload_len)) {
+            /* The P-CSCF port is network-assigned; accept any plaintext
+               datagram whose first line is a SIP request/status line. */
+            l_pcap.sip_offport++;
+            l_pcap.pkts++;
+            pcap_sip_record(p->payload, p->payload_len, ul, p);
+        }
+    } else {
+        l_pcap.tcp++;
+        pcap_port_note(p->dport);
+        int looks_sip = p->payload_len >= 8 &&
+                        sip_sniff_is_sip((const char *)p->payload, p->payload_len > 128 ? 128 : p->payload_len);
+        /* trusted marks an ESP-unwrapped IMS bearer: the UE side of the TCP
+           connection uses a random port (8101 in the reference capture), so
+           only the flow table can decide whether a later segment belongs to an
+           adopted SIP stream. Untrusted traffic must look like SIP up front. */
+        if (!hit && !looks_sip && !trusted) return;
+        l_pcap.pkts++;
+        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, p, trusted || hit, pcap_tcp_cb, p, mono_ms());
+    }
+}
+
+/* ESP with NULL encryption: the inner TCP/UDP header and the SIP payload are
+   in clear behind the 8-byte ESP header (this is the SM-S9370 / China Telecom
+   signalling bearer; tcpdump shows plaintext SIP there with port-s=5062). A
+   real cipher leaves garbage where the TCP header would be, so sip_sniff_tcp
+   fails and nothing is emitted. */
+static void pcap_handle_esp(const uint8_t *pkt, int esp_off, int ip_total, int v6, int ul) {
+    int esp_len = ip_total - esp_off;
+    const uint8_t *inner;
+    int inner_len, nh;
+    l_pcap.esp++;
+    if (!sip_sniff_esp_null(pkt + esp_off, esp_len, &inner, &inner_len, &nh)) return;
+    l_pcap.esp_null++;
+    struct sip_sniff_pkt p;
+    memset(&p, 0, sizeof(p));
+    if (nh == 6) {
+        /* The inner packet hides the addresses; the port pair alone keys the
+           flow table, which is enough for the single signalling connection. */
+        if (!sip_sniff_tcp(inner, inner_len, &p)) return;
+        if (v6) {
+            p.src.v6 = p.dst.v6 = 1;
+            memcpy(p.src.b, pkt + 8, 16);
+            memcpy(p.dst.b, pkt + 24, 16);
+        } else {
+            memcpy(p.src.b, pkt + 12, 4);
+            memcpy(p.dst.b, pkt + 16, 4);
+        }
+    } else {
+        if (!sip_sniff_udp(inner, inner_len, &p)) return;
+        if (v6) {
+            p.src.v6 = p.dst.v6 = 1;
+            memcpy(p.src.b, pkt + 8, 16);
+            memcpy(p.dst.b, pkt + 24, 16);
+        } else {
+            memcpy(p.src.b, pkt + 12, 4);
+            memcpy(p.dst.b, pkt + 16, 4);
+        }
+    }
+    p.ul = ul;   /* direction comes from the outer ESP packet, not the inner one */
+    pcap_sip_handle(&p, 1, ul);
+}
+
+static void pcap_handle(const uint8_t *pkt, int n, int ul) {
+    if (n < 20) return;
+    int ver = pkt[0] >> 4;
+    if (ver != 4 && ver != 6) return;             /* not IP */
+    l_pcap.ip++;
+    if (ver == 4) {
+        l_pcap.ip4++;
+        int ihl = (pkt[0] & 15) * 4;
+        int total = (pkt[2] << 8) | pkt[3];
+        if (ihl < 20 || total < ihl || total > n) return;
+        int frag = ((pkt[6] & 0x1f) << 8) | pkt[7];
+        if (frag & 0x1fff) return;
+        if (pkt[9] == 50) { l_pcap.esp4++; pcap_handle_esp(pkt, ihl, total, 0, ul); return; }
+        struct sip_sniff_pkt p;
+        if (!sip_sniff_ipv4(pkt, n, &p)) return;
+        p.ul = ul;
+        pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
+    } else {
+        l_pcap.ip6++;
+        int total = 40 + ((pkt[4] << 8) | pkt[5]);
+        if (total > n) total = n;
+        int nh = 0;
+        int off = pcap_ipv6_l4(pkt, total, &nh);
+        if (off < 0) return;
+        if (nh == 50) { l_pcap.esp6++; pcap_handle_esp(pkt, off, total, 1, ul); return; }
+        struct sip_sniff_pkt p;
+        if (!sip_sniff_ipv6(pkt, n, &p)) return;
+        p.ul = ul;
+        pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
+    }
+}
+
+static void *pcap_thread(void *arg) {
+    (void)arg;
+    char *buf = malloc(PCAP_BUF);
+    if (!buf) return NULL;
+    int backoff = 2000;
+    while (!g_stop) {
+        int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_ALL));
+        if (fd < 0) {
+            char why[48];
+            snprintf(why, sizeof(why), "socket_errno:%d", errno);
+            pthread_mutex_lock(&g_mu);
+            emit_ims_provider("af_packet", "unavailable", "false", why);
+            pthread_mutex_unlock(&g_mu);
+            lc_wait_ms(backoff);
+            if (backoff < 60000) backoff *= 2;
+            continue;
+        }
+        elog("SIP sniffer started (fd=%d, ETH_P_ALL)", fd);
+        pthread_mutex_lock(&g_mu);
+        emit_ims_provider("af_packet", "available", "true", "sip_any_port");
+        pthread_mutex_unlock(&g_mu);
+        backoff = 2000;
+        while (!g_stop) {
+            struct pollfd pf = { .fd = fd, .events = POLLIN };
+            int ready = poll(&pf, 1, 500);
+            if (ready < 0 && errno != EINTR) break;
+            if (ready > 0 && (pf.revents & POLLIN)) {
+                for (int burst = 0; burst < 128; burst++) {
+                    struct sockaddr_ll sll;
+                    socklen_t sln = sizeof(sll);
+                    ssize_t n = recvfrom(fd, buf, PCAP_BUF, MSG_DONTWAIT, (struct sockaddr *)&sll, &sln);
+                    if (n <= 0) break;
+                    int ul = (sll.sll_pkttype == PACKET_OUTGOING) ? 1 : 0;
+                    pcap_handle((const uint8_t *)buf, (int)n, ul);
+                }
+            }
+            pcap_publish();
+        }
+        close(fd);
+        pcap_publish();
+        elog("SIP sniffer stopped: ip %lu, udp %lu, tcp %lu, esp4 %lu, sip %lu (off-port %lu)",
+             l_pcap.ip, l_pcap.udp, l_pcap.tcp, l_pcap.esp4, l_pcap.sip, l_pcap.sip_offport);
+        if (!g_stop) lc_wait_ms(backoff);
+    }
+    free(buf);
+    return NULL;
+}
+
+static void pcap_start(void) {
+    if (g_pcap_started) return;
+    g_pcap_started = 1;
+    if (pthread_create(&g_pcap_th, NULL, pcap_thread, NULL) != 0) {
+        g_pcap_started = 0;
+        elog("SIP sniffer thread could not be started");
+    }
+}
+
+static void pcap_stop(void) {
+    if (!g_pcap_started) return;
+    /* g_stop is already set; the poll loop wakes within 500 ms. */
+    pthread_join(g_pcap_th, NULL);
+    g_pcap_started = 0;
 }
 
 static void logcat_start(void) {
@@ -6126,8 +6482,25 @@ static void emit_status_locked(const char *state, int rc) {
            g_dq.stats.dropped, g_dq_lo.stats.dropped);
     jb_add(&j, ",\"decode_epoch_dropped\":%lu,\"decode_coalesced\":%lu",
            g_dq_lo.stats.epoch_dropped + g_latest.epoch_dropped, g_latest.superseded);
-    jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d",
-           g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts);
+    jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d,"
+               "\"pcap_pkts\":%lu,\"pcap_sip\":%lu,\"pcap_ip_pkts\":%lu,\"pcap_ip4\":%lu,\"pcap_ip6\":%lu,"
+               "\"pcap_udp\":%lu,\"pcap_tcp\":%lu,\"pcap_esp\":%lu,\"pcap_esp4\":%lu,\"pcap_esp6\":%lu,"
+               "\"pcap_esp_null\":%lu,\"pcap_sip_offport\":%lu",
+           g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts,
+           g_pcap_snap.pkts, g_pcap_snap.sip, g_pcap_snap.ip, g_pcap_snap.ip4, g_pcap_snap.ip6,
+           g_pcap_snap.udp, g_pcap_snap.tcp, g_pcap_snap.esp, g_pcap_snap.esp4, g_pcap_snap.esp6,
+           g_pcap_snap.esp_null, g_pcap_snap.sip_offport);
+    if (g_pcap_snap.ip) {
+        char ports[200];
+        int pn = 0;
+        for (int i = 0; i < 8; i++) {
+            if (!g_pcap_snap.ports[i].n) continue;
+            pn += snprintf(ports + pn, sizeof(ports) - (size_t)pn, "%s%d:%lu",
+                           pn ? "," : "", g_pcap_snap.ports[i].port, g_pcap_snap.ports[i].n);
+            if (pn >= (int)sizeof(ports) - 40) break;
+        }
+        if (pn) jb_add(&j, ",\"pcap_ports\":\"%s\"", ports);
+    }
     if (g_last_pkt_mono) jb_add(&j, ",\"last_pkt_age_s\":%lld",
                                 (long long)((mono_ms() - g_last_pkt_mono) / 1000));
     if (g_snap_lock_ms > 0) jb_add(&j, ",\"snap_lock_ms\":%lld", g_snap_lock_ms);
@@ -6631,6 +7004,7 @@ int main(int argc, char **argv) {
     if (rc == 0) emit_ims_provider("qualcomm_diag", "subscribed", NULL, "");
     pthread_mutex_unlock(&g_mu);
     if (rc == 0 && !g_stop) logcat_start();
+    if (rc == 0 && !g_stop) pcap_start();
     int64_t connected_at = mono_ms(), last_snapshot = connected_at;
     int64_t last_diag_output = connected_at;
     unsigned long last_diag_callbacks = atomic_load_explicit(&g_dci_callbacks, memory_order_relaxed);
@@ -6712,6 +7086,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_dq_mu);
     if (g_dq_started) pthread_join(g_dq_th, NULL);
     logcat_stop();
+    pcap_stop();
     qmdl_stop_mask_worker();
     dci_stop();
     if (g_lib) dlclose(g_lib);

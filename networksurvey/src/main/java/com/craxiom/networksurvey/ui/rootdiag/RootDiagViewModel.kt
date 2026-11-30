@@ -631,6 +631,43 @@ class RootDiagViewModel internal constructor(
                 if (samples.size == MAX_NEIGHBOR_SAMPLES_PER_CODE) samples.removeFirst()
                 samples.addLast(value)
             }
+            "sip" -> {
+                /* The same message can arrive as a Samsung logcat summary first
+                   and as the full captured record a few milliseconds later.
+                   Keep one row inside a short window: the full record replaces
+                   every matching summary, and a summary that lands after the
+                   full record is dropped. The window and the Call-ID check keep
+                   later calls that reuse the same CSeq apart. */
+                val incoming = SipRecordIdentity(
+                    source = value.optString("src"),
+                    key = value.optString("sip_key"),
+                    callId = value.optString("call_id"),
+                    timeMs = value.optLong("received_elapsed_ms", 0L),
+                )
+                val identities = diagnosticRecords.map {
+                    SipRecordIdentity(
+                        source = it.optString("src"),
+                        key = it.optString("sip_key"),
+                        callId = it.optString("call_id"),
+                        timeMs = it.optLong("received_elapsed_ms", 0L),
+                    )
+                }
+                when (val decision = SipRecordDedupe.decide(identities, incoming)) {
+                    SipRecordDecision.Drop -> Unit
+                    SipRecordDecision.Append -> {
+                        if (diagnosticRecords.size == MAX_DIAGNOSTIC_MESSAGES) diagnosticRecords.removeFirst()
+                        diagnosticRecords.addLast(value)
+                    }
+                    is SipRecordDecision.Replace -> {
+                        val replaced = diagnosticRecords.toMutableList()
+                        replaced[decision.indices.first()] = value
+                        for (index in decision.indices.drop(1).sortedDescending()) replaced.removeAt(index)
+                        diagnosticRecords.clear()
+                        diagnosticRecords.addAll(replaced)
+                    }
+                }
+                DiagJournal.append(app, redactDiagnostic(value))
+            }
             "ims_provider", in signalingTypes -> {
                 val redacted = redactDiagnostic(value)
                 if (diagnosticRecords.size == MAX_DIAGNOSTIC_MESSAGES) diagnosticRecords.removeFirst()
@@ -1214,7 +1251,9 @@ class RootDiagViewModel internal constructor(
                 while (pending.isNotEmpty() && pending.first().id < firstVisibleMessageId) pending.removeFirst()
                 if (pending.isNotEmpty()) {
                     var detailChars = 0
-                    signalingState.value = (pending.reversed() + signalingState.value).asSequence()
+                    val chronological = signalingState.value.asReversed() + pending
+                    signalingState.value = SipRecordDedupe.apply(chronological) { it.sipIdentity() }
+                        .asReversed().asSequence()
                         .take(MAX_MESSAGES)
                         .takeWhile { record ->
                             detailChars += record.decodedTree.length +
@@ -2525,6 +2564,13 @@ class RootDiagViewModel internal constructor(
         if (pending.size == MAX_MESSAGES) pending.removeFirst()
         pending.addLast(record)
     }
+
+    private fun DiagRecord.sipIdentity() = SipRecordIdentity(
+        source = data.optString("src"),
+        key = if (type == "sip") data.optString("sip_key") else "",
+        callId = data.optString("call_id"),
+        timeMs = receivedAt,
+    )
 
     private fun collectorCommand(helper: File): String {
         // Match DiagCap's executable location so Android uses the same linker configuration.
