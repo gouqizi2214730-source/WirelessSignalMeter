@@ -31,7 +31,10 @@ return code, completed/failed query counts, query duration, sample age and the
 age of any in-flight query. Failures retain the last successful sample with its
 original timestamp. The flat `dci_router_log_drops` and
 `dci_router_event_drops` fields remain available after a successful query.
-Raw counters may reset or wrap; no unsigned drop deltas are inferred.
+Counter deltas are emitted only within the same channel generation while all
+counters remain monotonic. A reset, wrap, or generation change invalidates the
+delta instead of reporting a large unsigned loss. See
+[DCI-CHANNEL-HEALTH.md](DCI-CHANNEL-HEALTH.md) for channel and event handling.
 
 Stop signals the worker and joins it before releasing the DCI client or
 unloading libdiag. The existing process-wide three-second shutdown alarm also

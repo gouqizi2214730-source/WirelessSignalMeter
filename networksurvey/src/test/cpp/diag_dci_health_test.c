@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 #include "../../main/cpp/diag_dci_health.h"
+#include "../../main/cpp/diag_recovery.h"
 #ifndef DIAG_QUEUE_HOST_DLL
 #include <stdio.h>
 #include <stdatomic.h>
@@ -13,6 +14,7 @@ int _vsnprintf(char *, size_t, const char *, va_list);
 #define vsnprintf _vsnprintf
 int _fltused;
 typedef _Atomic(long long) atomic_llong;
+typedef _Atomic(unsigned) atomic_uint;
 #define ATOMIC_VAR_INIT(v) (v)
 #define atomic_load(p) __c11_atomic_load(p, __ATOMIC_SEQ_CST)
 #define atomic_store(p, v) __c11_atomic_store(p, v, __ATOMIC_SEQ_CST)
@@ -39,7 +41,8 @@ static int64_t mono_ms(void) { return clock_ms; }
 static int64_t pkt_now_ms(void) { return clock_ms; }
 static void emit_locked(const char *json) { (void)json; }
 static void elog(const char *format, ...) { (void)format; }
-static int (*p_healthstats)(int, struct diag_dci_health *, int);
+static int (*p_health)(int, struct diag_dci_health *, int);
+static atomic_uint g_dci_channel_generation;
 static int collector_depth, request_depth, lock_errors;
 static int create_calls, create_result, join_calls, timed_waits;
 static void pthread_mutex_lock(int *m) {
@@ -146,7 +149,8 @@ HEALTH_EXPORT int test_diag_dci_health(void) {
     dci_health_stop();
     CHECK(!create_calls && !g_health_pending && !join_calls);
 
-    p_healthstats = vendor_query;
+    p_health = vendor_query;
+    g_health.available = 1;
     g_client = -1;
     dci_health_start();
     CHECK(!create_calls);
