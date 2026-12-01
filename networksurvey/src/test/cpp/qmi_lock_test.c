@@ -222,5 +222,16 @@ __declspec(dllexport) int test_qmi_lock(void) {
     CHECK(qp_find_tlv(ssp_resp, sr, QP_TLV_SSP_NR_BANDS, &v, &len) == 1 && len == 4 && v[0] == 2);
     CHECK(qp_find_tlv(ssp_resp, sr, QP_TLV_SSP_NR_SA_GET, &v, &len) == 1 && len == 64 && v[9] == 0x20);
     CHECK(qp_find_tlv(ssp_resp, sr, QP_TLV_SSP_NR_NSA_GET, &v, &len) == 1 && len == 64 && v[9] == 0x20);
+
+    /* NAS 0x0045 bind subscription: SIM1 -> 01 01 00 00, SIM2 -> 01 01 00 01. */
+    n = qp_nas_bind_subscription(out, 900, 1);
+    CHECK(n == 7 + 4);
+    CHECK(out[0] == QMI_TYPE_REQ && qp_read16(out + 1) == 900);
+    CHECK(qp_read16(out + 3) == 0x0045 && qp_read16(out + 5) == 4);
+    CHECK(out[7] == 0x01 && out[8] == 0x01 && out[9] == 0x00 && out[10] == 0x00);
+    n = qp_nas_bind_subscription(out, 901, 2);
+    CHECK(n == 11 && out[10] == 0x01);
+    CHECK(qp_nas_bind_subscription(out, 902, 0) == 0);
+    CHECK(qp_nas_bind_subscription(out, 903, 3) == 0);
     return 0;
 }

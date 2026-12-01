@@ -26,6 +26,7 @@ enum {
     QMI_NAS_LTE_LOCK_GET = 0x00D7,
     QMI_NAS_NR_LOCK_SET = 0x010E,
     QMI_NAS_NR_LOCK_GET = 0x010F,
+    QMI_NAS_BIND_SUBSCRIPTION = 0x0045, /* per-client: later NAS requests target this SIM */
     QMI_DMS_SERVICE = 0x02,
     QMI_DMS_GET_BANDS = 0x0045,
 };
@@ -52,6 +53,8 @@ enum {
     QP_TLV_NR_TYPE = 0x01,             /* u32: 0 PCI, 1 ARFCN, 2 none, 3 multi-PCI, 4 gNB */
     QP_TLV_NR_PCI = 0x10,              /* pci:u16, scs:u32, arfcn:u32, band_mask:64B (74B) */
     QP_TLV_NR_ARFCN = 0x11,            /* count:u8(=1), arfcn:u32, scs:u32 (9B) */
+    /* 0x0045 (bind subscription). */
+    QP_TLV_BIND_SUB = 0x01,            /* u8: 0 primary (SIM1), 1 secondary (SIM2) */
 };
 
 static inline void qp_put16(uint8_t *p, uint32_t v) {
@@ -287,6 +290,17 @@ static inline size_t qp_nas_nr_lock_clear(uint8_t *out, uint32_t txn) {
 
 static inline size_t qp_nas_nr_lock_get(uint8_t *out, uint32_t txn) {
     return qp_finish(out, qp_req_hdr(out, txn, QMI_NAS_NR_LOCK_GET));
+}
+
+/* Bind this NAS client to SIM 1 or 2 (subscription 0/1). The binding lives
+ * with the client connection, so a one-shot probe binds once after connect.
+ * Returns 0 for a SIM outside 1..2. */
+static inline size_t qp_nas_bind_subscription(uint8_t *out, uint32_t txn, int sim) {
+    if (sim < 1 || sim > 2) return 0;
+    size_t at = qp_req_hdr(out, txn, QMI_NAS_BIND_SUBSCRIPTION);
+    uint8_t sub = (uint8_t)(sim - 1);
+    at = qp_tlv(out, at, QP_TLV_BIND_SUB, &sub, 1);
+    return qp_finish(out, at);
 }
 
 /* Locate one TLV in a well-formed response body. Returns 1 when found. */

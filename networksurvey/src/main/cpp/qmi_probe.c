@@ -345,7 +345,7 @@ static int readback_lte(int sd, uint32_t txn, uint8_t legacy[8], uint8_t ext[32]
     return 1;
 }
 
-static int run_lock_command(int argc, char **argv) {
+static int run_lock_command(int argc, char **argv, int sim) {
     const char *cmd = argv[1];
     const int need_dms = !strcmp(cmd, "bands-hw") || !strcmp(cmd, "bands-restore");
     const int need_nas = strcmp(cmd, "bands-hw") != 0;
@@ -359,6 +359,27 @@ static int run_lock_command(int argc, char **argv) {
         printf("QMI %s fail=lookup\n", cmd);
         if (dms >= 0) close(dms);
         return 3;
+    }
+    /* Dual SIM: bind this NAS client to the requested subscription before any
+     * request. Fail closed: a lock must never land on the other card. DMS
+     * band capability is modem-wide and needs no binding. */
+    if (need_nas && sim > 0) {
+        uint8_t bind[QMI_MAX];
+        int bn = (int)qp_nas_bind_subscription(bind, 900, sim);
+        int breply = 0;
+        int te = nas_exchange(sd, bind, bn, &breply);
+        uint16_t berr = 0;
+        enum qp_result br = te ? QP_MALFORMED : qp_read_result(bind, (size_t)breply, &berr);
+        if (br != QP_SUCCESS) {
+            if (te) printf("STEP sim-bind=transport_error:%s sim=%d\n", strerror(te), sim);
+            else if (br == QP_REJECTED) printf("STEP sim-bind=rejected(qmi_error=%u) sim=%d\n", (unsigned)berr, sim);
+            else printf("STEP sim-bind=malformed sim=%d\n", sim);
+            printf("QMI %s fail=sim_bind\n", cmd);
+            close(sd);
+            if (dms >= 0) close(dms);
+            return 9;
+        }
+        printf("STEP sim-bind=ok sim=%d\n", sim);
     }
 
     uint8_t buf[QMI_MAX];
@@ -634,7 +655,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "qmi-probe requires root.\n");
         return 1;
     }
-    if (argc >= 2 && is_lock_command(argv[1])) return run_lock_command(argc, argv);
+    /* "--sim N" (1 or 2) may appear anywhere; strip it so the command stays
+     * argv[1] and its own positional arguments are unchanged. */
+    int sim = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--sim") != 0) continue;
+        if (i + 1 >= argc || (strcmp(argv[i + 1], "1") != 0 && strcmp(argv[i + 1], "2") != 0)) {
+            printf("QMI fail=bad_sim\n");
+            return 2;
+        }
+        sim = argv[i + 1][0] - '0';
+        for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
+        argc -= 2;
+        break;
+    }
+    if (argc >= 2 && is_lock_command(argv[1])) return run_lock_command(argc, argv, sim);
     uint32_t service = argc >= 2 ? (uint32_t)strtoul(argv[1], NULL, 0) : QMI_NAS_SERVICE;
     printf("QMI probe: service 0x%x over QRTR\n", service);
 
