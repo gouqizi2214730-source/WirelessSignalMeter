@@ -6548,6 +6548,12 @@ static struct dci_mask_result g_base_mask, g_details_mask;
 static int g_dci_init_rc = -1, g_dci_init_errno;
 static int g_dci_setver_rc = -1;   /* diag_dci_set_version(1) result: -1 not queried */
 static int g_dci_client_rc = -1, g_dci_support_rc = -1, g_dci_stream_rc = -1, g_dci_stream_per_client;
+/* diag_get_health_stats_proc(proc, stats, size): returns 1001 (DCI_NO_ERROR) on
+   success; stats starts with the router's log and event drop counts (the vendor
+   diag_dci_sample prints them as "Log/Event Drop Count"). Optional symbol; see
+   dci_start for the dlsym. */
+typedef int (*dci_health_stats_fn)(int, void *, int);
+static dci_health_stats_fn p_healthstats;
 static int g_dci_client_id = -1, g_dci_support_mask = -1;
 static int g_diag_lifecycle_rc = -999;
 static int g_diag_router_restart_rc = -999;
@@ -6581,6 +6587,19 @@ static void emit_status_locked(const char *state, int rc) {
     if (g_dci_setver_rc != -1) {
         jb_add(&j, ",\"dci_sim_tags\":%s,\"dci_setver_rc\":%d,\"dci_sim1_pkts\":%lu,\"dci_sim2_pkts\":%lu",
                g_sim_tags ? "true" : "false", g_dci_setver_rc, g_sim_pkts[0], g_sim_pkts[1]);
+    }
+    /* Router-side drop counters, so a stall can be told apart from a drop
+       before our own queue. Optional libdiag symbol; absent on old routers. */
+    if (p_healthstats && g_dci_client_id >= 0) {
+        /* The real libdiag validates size in [17, 34] and works on a 28-byte
+           structure (the library's own `health_stats` object), refilling the
+           first 16 bytes with the router's drop counters. The vendor sample's
+           calls (size 0 or 16) are its error-path demos and do not pass. */
+        uint32_t hs[7] = { 0, 0, 0, 0, 0, 0, 0 };
+        int hs_rc = p_healthstats(g_proc, hs, 28);
+        if (hs_rc == 1001)
+            jb_add(&j, ",\"dci_router_log_drops\":%u,\"dci_router_event_drops\":%u",
+                   (unsigned)hs[0], (unsigned)hs[1]);
     }
     if (g_base_mask.count)
         jb_add(&j, ",\"dci_base_mask\":{\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d}",
@@ -6823,6 +6842,7 @@ static int dci_start(void) {
     p_eventcfg = (fn_event_cfg)dlsym(g_lib, "diag_event_stream_config");
     p_support = (fn_support)dlsym(g_lib, "diag_get_dci_support_list_proc");
     p_setver = (fn_set_version)dlsym(g_lib, "diag_dci_set_version");
+    p_healthstats = (dci_health_stats_fn)dlsym(g_lib, "diag_get_health_stats_proc");
     if (!p_init || !p_deinit || !p_reg || !p_rel || !p_logcfg || (!p_stream && !p_stream_proc)) { elog("required libdiag symbols missing"); return 3; }
     errno = 0;
     g_dci_init_rc = p_init(NULL);
