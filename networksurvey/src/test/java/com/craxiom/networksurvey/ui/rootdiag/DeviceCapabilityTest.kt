@@ -81,6 +81,14 @@ class DeviceCapabilityTest {
     }
 
     @Test
+    fun dualSimUsesDiagWhenRecordsAreSimTagged() {
+        assertTrue(DeviceCapabilities.displayUsesDiag(2, "NR", true, simTagged = true))
+        assertTrue(DeviceCapabilities.displayUsesDiag(2, "LTE", true, simTagged = true))
+        assertFalse(DeviceCapabilities.displayUsesDiag(2, "NR", false, simTagged = true))
+        assertFalse(DeviceCapabilities.displayUsesDiag(2, "GSM", true, simTagged = true))
+    }
+
+    @Test
     fun samsungLogcatUnavailableIsNotUnregistered() {
         val items = DeviceCapabilities.imsItems(
             listOf(ImsProviderStatus("samsung_logcat", "unavailable", false, "no_samsung_ims_tags")),

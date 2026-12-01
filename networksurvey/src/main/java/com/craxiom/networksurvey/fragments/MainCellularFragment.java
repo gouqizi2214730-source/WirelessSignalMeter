@@ -112,6 +112,14 @@ public class MainCellularFragment extends AServiceDataFragment
         return activeSubscriptionInfoList.get(index).getSubscriptionId();
     }
 
+    /** Physical slot (0-based) of the selected SIM, or -1 if unknown. */
+    public int getCurrentSimSlotIndex() {
+        if (activeSubscriptionInfoList == null || activeSubscriptionInfoList.isEmpty()) return -1;
+        int index = currentSimIndex;
+        if (index < 0 || index >= activeSubscriptionInfoList.size()) index = 0;
+        return activeSubscriptionInfoList.get(index).getSimSlotIndex();
+    }
+
     /** 获取当前 SIM 标签 */
     public String getCurrentSimLabel() {
         if (activeSubscriptionInfoList == null || activeSubscriptionInfoList.isEmpty()) return "No SIM";

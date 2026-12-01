@@ -42,6 +42,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -148,6 +149,10 @@ internal data class RootSignalState(
     val hasModemPackets: Boolean = false,
     val modemWaitTimedOut: Boolean = false,
     val lastNeighborMeasurementAt: Map<String, Long> = emptyMap(),
+    /* 0 follows the live serving cell; 1/2 pins the selected subscription. */
+    val selectedSim: Int = 0,
+    /* The collector's DCI extended header names each record's subscription. */
+    val simTagged: Boolean = false,
 ) {
     fun hasLiveServingCell(protocol: String?, now: Long): Boolean =
         status == RootDiagStatus.Running && records.any { record ->
@@ -205,6 +210,19 @@ class RootDiagViewModel internal constructor(
     private val app = application
     private val signalState = MutableStateFlow(RootSignalState())
     internal val signal = signalState.asStateFlow()
+    /* Per-record subscription tags granted by the router (status.dci_sim_tags). */
+    private val simTags = MutableStateFlow(false)
+    internal val collectorSimTags: StateFlow<Boolean> = simTags.asStateFlow()
+
+    init {
+        SimSelection.init(application)
+    }
+
+    /** Signal page's top-right SIM button: 0 = follow, 1/2 = a subscription. */
+    internal fun selectSim(slot: Int) {
+        SimSelection.set(app, slot)
+        signalState.value = signalState.value.copy(selectedSim = SimSelection.slot.value, simTagged = simTags.value)
+    }
     private val signalingState = MutableStateFlow<List<DiagRecord>>(emptyList())
     internal val signaling = signalingState.asStateFlow()
     private val recordingDirectory by lazy { File(app.noBackupFilesDir, "qmdl") }
@@ -639,6 +657,7 @@ class RootDiagViewModel internal constructor(
         when (type) {
             "status" -> {
                 lastCollectorStatus = value
+                simTags.value = value.optBoolean("dci_sim_tags")
                 DiagJournal.append(app, redactDiagnostic(value))
             }
             "qmdl" -> {
@@ -1315,7 +1334,8 @@ class RootDiagViewModel internal constructor(
                 hadBeenRunning = true
                 restartAttempt = 0
             }
-            val radioSim = metrics.values.filter { it.type == "serving" }.maxByOrNull { it.id }?.data?.diagSim() ?: 0
+            val selectedSlot = SimSelection.slot.value
+            val radioSim = displaySim()
             val carriers = if (status == RootDiagStatus.Running) nrCarriersBySim[radioSim]?.snapshot(now).orEmpty() else emptyList()
             val retained = carriers.count { it.lastObservation() }
             val caCounts = carriers.size - retained to retained
@@ -1338,13 +1358,28 @@ class RootDiagViewModel internal constructor(
                 modemWaitTimedOut = status == RootDiagStatus.Running && !hasModemPackets &&
                     readyAt?.let { now - it >= MODEM_WAIT_TIMEOUT } == true,
                 lastNeighborMeasurementAt = lastNeighborMeasurementAt.toMap(),
+                selectedSim = if (simTags.value) selectedSlot else 0,
+                simTagged = simTags.value,
             )
         }
 
+        /* The subscription the signal page shows: the pinned SIM when the router
+           tags records per subscription (status.dci_sim_tags) and that SIM has a
+           serving cell, otherwise the newest serving record's SIM. */
+        private fun displaySim(): Int {
+            val servingRows = metrics.values.filter { it.type == "serving" }
+            val autoSim = servingRows.maxByOrNull { it.id }?.data?.diagSim() ?: 0
+            return SimSelection.resolve(simTags.value, SimSelection.slot.value, autoSim) { sim ->
+                servingRows.any { it.data.diagSim() == sim }
+            }
+        }
+
         private fun publishCharts() {
+            val radioSim = displaySim()
             for (rat in listOf("NR", "LTE")) {
                 val record = metrics.values.filter {
-                    it.type == "serving" && it.data.optString("rat") == rat
+                    it.type == "serving" && it.data.optString("rat") == rat &&
+                        (radioSim == 0 || it.data.diagSim() == radioSim)
                 }.maxByOrNull { it.id } ?: continue
                 if (lastChartRecords.put(rat, record.id) != record.id) {
                     val protocol = if (rat == "NR") CellularProtocol.NR else CellularProtocol.LTE

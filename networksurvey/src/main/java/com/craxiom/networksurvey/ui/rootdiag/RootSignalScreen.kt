@@ -138,7 +138,13 @@ internal fun RootSignalScreen(
             else -> false
         }
     }.maxByOrNull { it.id } ?: allServing.maxByOrNull { it.id }
-    val radioSim = matchedServing?.data?.diagSim() ?: 0
+    val autoSim = matchedServing?.data?.diagSim() ?: 0
+    /* The signal page's top-right SIM button pins the card; fall back to the
+       auto pick when the chosen subscription has no serving cell yet (idle or
+       out of service), so the page never goes blank. */
+    val radioSim = SimSelection.resolve(state.simTagged, state.selectedSim, autoSim) { sim ->
+        allServing.any { it.data.diagSim() == sim }
+    }
     val records = remember(allRecords, radioSim) {
         allRecords.mapValues { (_, rows) -> rows.filter { it.data.diagSim() == radioSim } }
     }

@@ -280,14 +280,17 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
         }.distinctUntilChanged()
     }
     val presentation by presentationFlow.collectAsStateWithLifecycle(initialValue = presentation())
-    // DIAG has no reliable subscription id, so dual-SIM display stays on Android Telephony.
-    // Collection itself is not stopped when more than one SIM is active.
+    // Dual SIM uses the DIAG view only when the router tags each record's
+    // subscription (status.dci_sim_tags); the top-right SIM button then
+    // switches the displayed card. Otherwise the Android Telephony view stays
+    // primary. Collection itself is never stopped when two SIMs are active.
+    val simTagged by rootDiag.collectorSimTags.collectAsStateWithLifecycle(initialValue = false)
     val diagLive = presentation.status == RootDiagStatus.Running
     val diagServing = presentation.liveServing ||
         (protocol == CellularProtocol.LTE && nrServing != null && presentation.liveNrServing)
     // A returning HomeScreen can have live DIAG data before the selected SIM fragment is restored.
     val diagCells = androidCells?.takeIf {
-        DeviceCapabilities.displayUsesDiag(fragment?.simCount ?: simCount, protocol?.name, diagServing)
+        DeviceCapabilities.displayUsesDiag(fragment?.simCount ?: simCount, protocol?.name, diagServing, simTagged)
     }
     val useRoot = diagCells != null
     LaunchedEffect(active, fragment, useRoot, protocol, simCount) {
@@ -305,13 +308,19 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
         cellular?.setSimSwitchCallback { _, count, _ ->
             simCount = count
             subscriptionId = cellular.currentSubscriptionId.takeIf { it >= 0 }
+            /* The same button switches the DIAG view's card (signal page filter
+               and the band-lock target). DIAG subscription 1/2 is the physical
+               slot 0/1, not the index in the active-subscription list; a single
+               SIM follows the live serving cell. */
+            val slot = cellular.currentSimSlotIndex
+            rootDiag.selectSim(if (count > 1 && slot in 0..1) slot + 1 else 0)
         }
         simCount = cellular?.simCount ?: 0
         subscriptionId = cellular?.currentSubscriptionId?.takeIf { it >= 0 }
         onDispose { cellular?.setSimSwitchCallback(null) }
     }
 
-    val actions = if (!useRoot && simCount > 1) {
+    val actions = if (simCount > 1) {
         listOf(AppBarAction(R.drawable.ic_sim_switch, R.string.sim_switch, onClick = { fragment?.switchToNextSim() }))
     } else emptyList()
     HomeTabPage(R.string.home_signal, actions) { scrollBehavior ->
