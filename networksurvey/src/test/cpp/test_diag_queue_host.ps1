@@ -23,6 +23,8 @@ $utilities = @(
     (Block 'struct pdsch_acc {' '/* LTE scheduling layouts'))
 [IO.File]::WriteAllText((Join-Path $target 'diag_epoch_worker_under_test.inc'),
     (Block 'static void nr_statistics_reset(' 'static void voice_update('))
+& python (Join-Path $PSScriptRoot 'extract_dci_health_test.py') $target
+if ($LASTEXITCODE) { throw 'Health production extraction failed' }
 [IO.File]::WriteAllText((Join-Path $target 'string.h'),
     "#include <stddef.h>`nvoid *memset(void *, int, size_t);`nvoid *memcpy(void *, const void *, size_t);`nint strcmp(const char *, const char *);`n")
 $def = Join-Path $target 'msvcrt.def'
@@ -36,7 +38,7 @@ $stackLib = Join-Path $target 'kernelbase.lib'
 [IO.File]::WriteAllText($stackDef, "LIBRARY kernelbase.dll`nEXPORTS`n__chkstk`n")
 & "$bin/llvm-dlltool.exe" -m i386:x86-64 -d $stackDef -l $stackLib
 if ($LASTEXITCODE) { throw 'Stack-probe import generation failed' }
-foreach ($suite in 'diag_queue', 'diag_epoch') {
+foreach ($suite in 'diag_queue', 'diag_epoch', 'diag_dci_health') {
     $obj = Join-Path $target "${suite}_test.obj"
     $dll = Join-Path $target "${suite}_test.dll"
     & "$bin/clang.exe" --target=x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fno-builtin `
@@ -53,6 +55,8 @@ public static class DiagQueueHostTests {
     public static extern int test_diag_queue();
     [DllImport(@"$(Join-Path $target 'diag_epoch_test.dll')", CallingConvention = CallingConvention.Cdecl)]
     public static extern int test_diag_epoch_worker();
+    [DllImport(@"$(Join-Path $target 'diag_dci_health_test.dll')", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int test_diag_dci_health();
 }
 "@
 $result = [DiagQueueHostTests]::test_diag_queue()
@@ -61,3 +65,6 @@ Write-Output 'PASS DIAG queue: FIFO, overflow, wraparound, priority isolation, e
 $result = [DiagQueueHostTests]::test_diag_epoch_worker()
 if ($result) { throw "DIAG epoch worker test failed at line $result" }
 Write-Output 'PASS production DIAG worker: cross-cell filtering, same-cell retention, untimed/equal packets, wrapped backlog, worker reset and A-B-A cumulative baseline reset'
+$result = [DiagQueueHostTests]::test_diag_dci_health()
+if ($result) { throw "DCI health test failed at line $result" }
+Write-Output 'PASS DCI health: ABI, optional support, cached status, lock isolation, coalescing and failure retention'

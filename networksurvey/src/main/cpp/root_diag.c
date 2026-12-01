@@ -218,6 +218,7 @@ static void on_sig(int signo) {
 #include "diag_queue.c"
 #include "diag_recovery.h"
 #include "diag_event.h"
+#include "diag_dci_health.h"
 #include "ims_logcat.c"
 #include "nr_csf_window.h"
 #include "lte_nas_parameters.h"
@@ -6548,11 +6549,7 @@ static struct dci_mask_result g_base_mask, g_details_mask;
 static int g_dci_init_rc = -1, g_dci_init_errno;
 static int g_dci_setver_rc = -1;   /* diag_dci_set_version(1) result: -1 not queried */
 static int g_dci_client_rc = -1, g_dci_support_rc = -1, g_dci_stream_rc = -1, g_dci_stream_per_client;
-/* diag_get_health_stats_proc(proc, stats, size): returns 1001 (DCI_NO_ERROR) on
-   success; stats starts with the router's log and event drop counts (the vendor
-   diag_dci_sample prints them as "Log/Event Drop Count"). Optional symbol; see
-   dci_start for the dlsym. */
-typedef int (*dci_health_stats_fn)(int, void *, int);
+typedef int (*dci_health_stats_fn)(int, struct diag_dci_health *, int);
 static dci_health_stats_fn p_healthstats;
 static int g_dci_client_id = -1, g_dci_support_mask = -1;
 static int g_diag_lifecycle_rc = -999;
@@ -6563,6 +6560,39 @@ static atomic_int g_diag_recovery_last_rc = ATOMIC_VAR_INIT(-2);
 static atomic_llong g_diag_recovery_last_ms = ATOMIC_VAR_INIT(0);
 static atomic_llong g_diag_recovery_silent_ms = ATOMIC_VAR_INIT(0);
 static atomic_ulong g_diag_recovery_callbacks = ATOMIC_VAR_INIT(0);
+
+enum dci_health_reason {
+    DCI_HEALTH_START = 1, DCI_HEALTH_PERIODIC = 2,
+    DCI_HEALTH_BEFORE_RECOVERY = 8, DCI_HEALTH_AFTER_RECOVERY = 16
+};
+/* Cached results are protected by g_mu; the vendor call never holds it. */
+static struct {
+    struct diag_dci_health counters;
+    unsigned long queries, failures;
+    int rc, valid;
+    unsigned reason_flags;
+    int64_t sampled_at, finished_at, duration_ms;
+} g_health = {.rc = -1};
+static atomic_llong g_health_query_at = ATOMIC_VAR_INIT(0);
+
+static void dci_health_status_locked(struct jb *j, int64_t now) {
+    jb_add(j, ",\"dci_health\":{\"available\":%s,\"rc\":%d,\"queries\":%lu,\"failures\":%lu",
+           p_healthstats ? "true" : "false", g_health.rc, g_health.queries, g_health.failures);
+    if (g_health.finished_at)
+        jb_add(j, ",\"query_age_ms\":%lld,\"duration_ms\":%lld,\"reason_flags\":%u",
+               (long long)(now - g_health.finished_at), (long long)g_health.duration_ms, g_health.reason_flags);
+    int64_t query_at = atomic_load(&g_health_query_at);
+    if (query_at) jb_add(j, ",\"inflight_ms\":%lld", (long long)(now - query_at));
+    if (g_health.valid)
+        jb_add(j, ",\"sample_age_ms\":%lld,\"log_dropped\":%u,\"event_dropped\":%u"
+                  ",\"log_received\":%u,\"event_received\":%u",
+               (long long)(now - g_health.sampled_at), g_health.counters.log_dropped,
+               g_health.counters.event_dropped, g_health.counters.log_received, g_health.counters.event_received);
+    jb_add(j, "}");
+    if (g_health.valid)
+        jb_add(j, ",\"dci_router_log_drops\":%u,\"dci_router_event_drops\":%u",
+               g_health.counters.log_dropped, g_health.counters.event_dropped);
+}
 
 static void emit_status_locked(const char *state, int rc) {
     struct jb j; jb_init(&j, "status");
@@ -6588,19 +6618,7 @@ static void emit_status_locked(const char *state, int rc) {
         jb_add(&j, ",\"dci_sim_tags\":%s,\"dci_setver_rc\":%d,\"dci_sim1_pkts\":%lu,\"dci_sim2_pkts\":%lu",
                g_sim_tags ? "true" : "false", g_dci_setver_rc, g_sim_pkts[0], g_sim_pkts[1]);
     }
-    /* Router-side drop counters, so a stall can be told apart from a drop
-       before our own queue. Optional libdiag symbol; absent on old routers. */
-    if (p_healthstats && g_dci_client_id >= 0) {
-        /* The real libdiag validates size in [17, 34] and works on a 28-byte
-           structure (the library's own `health_stats` object), refilling the
-           first 16 bytes with the router's drop counters. The vendor sample's
-           calls (size 0 or 16) are its error-path demos and do not pass. */
-        uint32_t hs[7] = { 0, 0, 0, 0, 0, 0, 0 };
-        int hs_rc = p_healthstats(g_proc, hs, 28);
-        if (hs_rc == 1001)
-            jb_add(&j, ",\"dci_router_log_drops\":%u,\"dci_router_event_drops\":%u",
-                   (unsigned)hs[0], (unsigned)hs[1]);
-    }
+    dci_health_status_locked(&j, now);
     if (g_base_mask.count)
         jb_add(&j, ",\"dci_base_mask\":{\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d}",
                g_base_mask.count, g_base_mask.batch_rc, g_base_mask.accepted);
@@ -6715,6 +6733,91 @@ static const int k_event_codes[] = {
     3189, 3243, 3270, 3271, 3272, 3274, 3275, 3279, 3281,
 };
 #define N_EVENT_CODES ((int)(sizeof(k_event_codes) / sizeof(k_event_codes[0])))
+
+static pthread_mutex_t g_health_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_health_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t g_health_thread;
+static int g_health_started, g_health_exit;
+static unsigned g_health_pending;
+
+static void dci_health_request(unsigned reason) {
+    if (!g_health_started) return;
+    pthread_mutex_lock(&g_health_mu);
+    g_health_pending |= reason;
+    pthread_cond_signal(&g_health_cond);
+    pthread_mutex_unlock(&g_health_mu);
+}
+
+static void *dci_health_worker(void *unused) {
+    (void)unused;
+    int64_t previous_query = 0;
+    pthread_mutex_lock(&g_health_mu);
+    while (!g_health_exit) {
+        while (!g_health_exit && !g_health_pending) pthread_cond_wait(&g_health_cond, &g_health_mu);
+        if (g_health_exit) break;
+        int64_t remaining = previous_query ? 5000 - (mono_ms() - previous_query) : 0;
+        if (remaining > 0) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += remaining / 1000;
+            until.tv_nsec += (remaining % 1000) * 1000000;
+            if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&g_health_cond, &g_health_mu, &until);
+            continue;
+        }
+        unsigned reasons = g_health_pending;
+        g_health_pending = 0;
+        pthread_mutex_unlock(&g_health_mu);
+        struct diag_dci_health sample = {0};
+        int64_t started = mono_ms();
+        previous_query = started;
+        atomic_store(&g_health_query_at, started);
+        /* The ABI is (registered client, 20-byte stats, peripheral).
+         * Local MPSS is peripheral zero, independent of processor/SIM.
+         * Some vendor implementations wait without a timeout. This dedicated
+         * worker holds no collector/subscription locks during that call. */
+        int rc = p_healthstats(g_client, &sample, 0);
+        int64_t finished = mono_ms();
+        atomic_store(&g_health_query_at, 0);
+        pthread_mutex_lock(&g_mu);
+        g_health.queries++;
+        g_health.rc = rc;
+        g_health.reason_flags = reasons;
+        g_health.finished_at = finished;
+        g_health.duration_ms = finished - started;
+        if (rc == DCI_OK) {
+            g_health.counters = sample;
+            g_health.sampled_at = finished;
+            g_health.valid = 1;
+        } else {
+            g_health.failures++;
+        }
+        pthread_mutex_unlock(&g_mu);
+        pthread_mutex_lock(&g_health_mu);
+    }
+    pthread_mutex_unlock(&g_health_mu);
+    return NULL;
+}
+
+static void dci_health_start(void) {
+    if (!p_healthstats || g_client < 0 || g_health_started) return;
+    int rc = pthread_create(&g_health_thread, NULL, dci_health_worker, NULL);
+    if (rc) { elog("DCI health worker unavailable (%d)", rc); return; }
+    g_health_started = 1;
+    dci_health_request(DCI_HEALTH_START);
+}
+
+static void dci_health_stop(void) {
+    if (!g_health_started) return;
+    pthread_mutex_lock(&g_health_mu);
+    g_health_exit = 1;
+    pthread_cond_signal(&g_health_cond);
+    pthread_mutex_unlock(&g_health_mu);
+    /* The existing process-wide 3 s shutdown alarm bounds vendor waits.
+     * Never release the client or dlclose libdiag under an in-flight call. */
+    pthread_join(g_health_thread, NULL);
+    g_health_started = 0;
+}
 
 static void record_subscriptions(const uint16_t *codes, int count, int result) {
     pthread_mutex_lock(&g_mu);
@@ -6961,6 +7064,7 @@ static int restart_vendor_diag_router(void) {
 }
 
 static void dci_resubscribe_base(int attempt) {
+    dci_health_request(DCI_HEALTH_BEFORE_RECOVERY);
     if (attempt == 1) {
         g_diag_router_restart_rc = restart_vendor_diag_router();
         elog("vendor.diag-router restart -> %d", g_diag_router_restart_rc);
@@ -6991,6 +7095,7 @@ static void dci_resubscribe_base(int attempt) {
            g_event_subscribe_rc, g_events_accepted);
     jb_emit(&j);
     pthread_mutex_unlock(&g_mu);
+    dci_health_request(DCI_HEALTH_AFTER_RECOVERY);
 }
 
 static void dci_stop(void) {
@@ -7171,7 +7276,9 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_mu);
     if (rc == 0 && !g_stop) logcat_start();
     if (rc == 0 && !g_stop) pcap_start();
+    if (rc == 0 && !g_stop) dci_health_start();
     int64_t connected_at = mono_ms(), last_snapshot = connected_at;
+    int64_t last_health_request = connected_at;
     int64_t last_diag_output = connected_at;
     unsigned long last_diag_callbacks = atomic_load_explicit(&g_dci_callbacks, memory_order_relaxed);
     unsigned live_requested = LIVE_MASK_NONE;
@@ -7194,6 +7301,10 @@ int main(int argc, char **argv) {
         } else if (ready > 0 && input.revents != 0) break;
         if (ready < 0 && errno != EINTR) break;
         int64_t now = mono_ms();
+        if (now - last_health_request >= 30000) {
+            dci_health_request(DCI_HEALTH_PERIODIC);
+            last_health_request = now;
+        }
         if (now - last_snapshot < 1000) continue;
         unsigned long diag_callbacks = atomic_load_explicit(&g_dci_callbacks, memory_order_relaxed);
         if (diag_callbacks != last_diag_callbacks) {
@@ -7258,6 +7369,7 @@ int main(int argc, char **argv) {
     logcat_stop();
     pcap_stop();
     qmdl_stop_mask_worker();
+    dci_health_stop();
     dci_stop();
     if (g_lib) dlclose(g_lib);
     return rc == 0 ? 0 : 10 + rc;
