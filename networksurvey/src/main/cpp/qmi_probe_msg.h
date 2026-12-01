@@ -53,6 +53,12 @@ enum {
     QP_TLV_NR_TYPE = 0x01,             /* u32: 0 PCI, 1 ARFCN, 2 none, 3 multi-PCI, 4 gNB */
     QP_TLV_NR_PCI = 0x10,              /* pci:u16, scs:u32, arfcn:u32, band_mask:64B (74B) */
     QP_TLV_NR_ARFCN = 0x11,            /* count:u8(=1), arfcn:u32, scs:u32 (9B) */
+    /* 0x010F (NR cell lock get) reply: every id is one above its SET twin. */
+    QP_TLV_NR_GET_TYPE = 0x10,         /* u32, same enum as QP_TLV_NR_TYPE */
+    QP_TLV_NR_GET_PCI = 0x11,          /* same 74-byte layout as QP_TLV_NR_PCI */
+    QP_TLV_NR_GET_ARFCN = 0x12,        /* count:u8 + count*[arfcn:u32, scs:u32] */
+    QP_TLV_NR_GET_MULTI = 0x13,        /* multi-PCI lock (layout not decoded) */
+    QP_TLV_NR_GET_GNB = 0x14,          /* count:u8 + count*gnb_id:u64 [+ id_bits:u8] */
     /* 0x0045 (bind subscription). */
     QP_TLV_BIND_SUB = 0x01,            /* u8: 0 primary (SIM1), 1 secondary (SIM2) */
 };
@@ -292,6 +298,11 @@ static inline size_t qp_nas_nr_lock_get(uint8_t *out, uint32_t txn) {
     return qp_finish(out, qp_req_hdr(out, txn, QMI_NAS_NR_LOCK_GET));
 }
 
+enum { QP_NR_LOCK_PCI = 0, QP_NR_LOCK_ARFCN = 1, QP_NR_LOCK_NONE = 2, QP_NR_LOCK_MULTI = 3, QP_NR_LOCK_GNB = 4 };
+
+/* Lock type from a successful 0x010F reply (TLV 0x10), or -1 when absent. */
+static inline int qp_nr_lock_type(const uint8_t *p, size_t n);
+
 /* Bind this NAS client to SIM 1 or 2 (subscription 0/1). The binding lives
  * with the client connection, so a one-shot probe binds once after connect.
  * Returns 0 for a SIM outside 1..2. */
@@ -361,6 +372,13 @@ static inline enum qp_result qp_read_result(const uint8_t *p, size_t n,
         return QP_MALFORMED;
     *error = code;
     return status == 0 ? QP_SUCCESS : QP_REJECTED;
+}
+
+static inline int qp_nr_lock_type(const uint8_t *p, size_t n) {
+    const uint8_t *v = NULL;
+    uint16_t len = 0;
+    if (!qp_find_tlv(p, n, QP_TLV_NR_GET_TYPE, &v, &len) || len != 4) return -1;
+    return (int)qp_read32(v);
 }
 
 #endif

@@ -233,5 +233,34 @@ __declspec(dllexport) int test_qmi_lock(void) {
     CHECK(n == 11 && out[10] == 0x01);
     CHECK(qp_nas_bind_subscription(out, 902, 0) == 0);
     CHECK(qp_nas_bind_subscription(out, 903, 3) == 0);
+
+    /* 0x010F reply: type sits in TLV 0x10 (SET uses 0x01), PCI cell in 0x11. */
+    uint8_t nr_get[128];
+    size_t ng = qp_req_hdr(nr_get, 40, QMI_NAS_NR_LOCK_GET);
+    nr_get[0] = QMI_TYPE_RESP;
+    ng = qp_tlv(nr_get, ng, 0x02, res, 4);
+    uint8_t nr_type[4] = {QP_NR_LOCK_NONE, 0, 0, 0};
+    ng = qp_tlv(nr_get, ng, QP_TLV_NR_GET_TYPE, nr_type, 4);
+    qp_put16(nr_get + 5, (uint32_t)(ng - QMI_HEADER));
+    CHECK(qp_nr_lock_type(nr_get, ng) == QP_NR_LOCK_NONE);
+    nr_type[0] = QP_NR_LOCK_PCI;
+    ng = qp_req_hdr(nr_get, 41, QMI_NAS_NR_LOCK_GET);
+    nr_get[0] = QMI_TYPE_RESP;
+    ng = qp_tlv(nr_get, ng, 0x02, res, 4);
+    ng = qp_tlv(nr_get, ng, QP_TLV_NR_GET_TYPE, nr_type, 4);
+    uint8_t nr_cell[74] = {0};
+    qp_put16(nr_cell, 100);
+    qp_put32(nr_cell + 6, 627264);
+    ng = qp_tlv(nr_get, ng, QP_TLV_NR_GET_PCI, nr_cell, 74);
+    qp_put16(nr_get + 5, (uint32_t)(ng - QMI_HEADER));
+    CHECK(qp_nr_lock_type(nr_get, ng) == QP_NR_LOCK_PCI);
+    CHECK(qp_find_tlv(nr_get, ng, QP_TLV_NR_GET_PCI, &v, &len) == 1 && len == 74 && qp_read16(v) == 100);
+    /* A reply carrying the type only under the SET id (0x01) is not a lock type. */
+    ng = qp_req_hdr(nr_get, 42, QMI_NAS_NR_LOCK_GET);
+    nr_get[0] = QMI_TYPE_RESP;
+    ng = qp_tlv(nr_get, ng, 0x02, res, 4);
+    ng = qp_tlv(nr_get, ng, QP_TLV_NR_TYPE, nr_type, 4);
+    qp_put16(nr_get + 5, (uint32_t)(ng - QMI_HEADER));
+    CHECK(qp_nr_lock_type(nr_get, ng) == -1);
     return 0;
 }

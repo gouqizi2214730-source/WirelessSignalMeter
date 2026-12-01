@@ -550,6 +550,26 @@ static int run_lock_command(int argc, char **argv, int sim) {
                 (uint32_t)scs, (uint32_t)strtoul(argv[3], NULL, 0), nr_mask);
         }
     } else if (!strcmp(cmd, "cellnr-clear")) {
+        /* Most firmware rejects a type-2 clear while no NR lock is active, so
+         * read the lock first and report success without writing when it is
+         * already clear. A failed read still attempts the clear. */
+        n = (int)qp_nas_nr_lock_get(buf, 40);
+        int pre_reply = 0;
+        uint16_t pre_err = 0;
+        if (!nas_exchange(sd, buf, n, &pre_reply) &&
+            qp_read_result(buf, (size_t)pre_reply, &pre_err) == QP_SUCCESS) {
+            int type = qp_nr_lock_type(buf, (size_t)pre_reply);
+            printf("QMI cellnr-clear before_type=%d\n", type);
+            if (type == QP_NR_LOCK_NONE) {
+                printf("QMI cellnr-clear already_clear\n");
+                printf("VERDICT ok\n");
+                close(sd);
+                if (dms >= 0) close(dms);
+                return 0;
+            }
+        } else {
+            printf("QMI cellnr-clear before_type=unknown\n");
+        }
         n = (int)qp_nas_nr_lock_clear(buf, 1);
     } else {
         n = (int)qp_nas_nr_lock_get(buf, 1);
@@ -582,11 +602,27 @@ static int run_lock_command(int argc, char **argv, int sim) {
                 printf("\n");
             }
         } else {
-            if (qp_find_tlv(buf, (size_t)reply, QP_TLV_NR_TYPE, &v, &len) && len == 4)
-                printf("QMI cellnr type=%u\n", (unsigned)qp_read32(v));
-            if (qp_find_tlv(buf, (size_t)reply, QP_TLV_NR_PCI, &v, &len) && len >= 10)
+            /* 0x010F reply ids are one above the 0x010E SET ids. */
+            int type = qp_nr_lock_type(buf, (size_t)reply);
+            if (type >= 0) printf("QMI cellnr type=%d\n", type);
+            if (qp_find_tlv(buf, (size_t)reply, QP_TLV_NR_GET_PCI, &v, &len) && len >= 10)
                 printf("QMI cellnr pci=%u arfcn=%u scs_index=%u\n",
                     (unsigned)qp_read16(v), (unsigned)qp_read32(v + 6), (unsigned)qp_read32(v + 2));
+            if (qp_find_tlv(buf, (size_t)reply, QP_TLV_NR_GET_ARFCN, &v, &len) && len >= 1) {
+                printf("QMI cellnr arfcns=%u", (unsigned)v[0]);
+                for (unsigned i = 0; i < v[0] && 1u + i * 8u + 8u <= len; i++)
+                    printf(" %u:%u", (unsigned)qp_read32(v + 1 + i * 8), (unsigned)qp_read32(v + 5 + i * 8));
+                printf("\n");
+            }
+            if (qp_find_tlv(buf, (size_t)reply, QP_TLV_NR_GET_MULTI, &v, &len))
+                printf("QMI cellnr multi_pci len=%u\n", (unsigned)len);
+            if (qp_find_tlv(buf, (size_t)reply, QP_TLV_NR_GET_GNB, &v, &len) && len >= 1) {
+                printf("QMI cellnr gnbs=%u", (unsigned)v[0]);
+                for (unsigned i = 0; i < v[0] && 1u + i * 8u + 8u <= len; i++)
+                    printf(" %llu", (unsigned long long)qp_read32(v + 1 + i * 8) |
+                        ((unsigned long long)qp_read32(v + 5 + i * 8) << 32));
+                printf("\n");
+            }
         }
     }
     if (result == QP_SUCCESS && !strcmp(cmd, "bands-set")) {
