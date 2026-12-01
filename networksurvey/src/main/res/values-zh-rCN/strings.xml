@@ -379,6 +379,7 @@
     <string name="diag_bwp_rbs">起始 RB %1$d · %2$d RB</string>
     <string name="diag_max_dl_layers">最大下行层数</string>
     <string name="diag_last_nr_rar_ta">最近 NR 随机接入 TA</string>
+    <string name="diag_last_lte_rar_ta">最近 LTE 随机接入 TA</string>
     <string name="diag_no_messages">暂未收到信令</string>
     <string name="diag_waiting_modem_packets">已连接 DIAG，正在等待基带数据</string>
     <string name="diag_modem_wait_timed_out">DIAG 已连接，暂未收到可用的基带数据。</string>

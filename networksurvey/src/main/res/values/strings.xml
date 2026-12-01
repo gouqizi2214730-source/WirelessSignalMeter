@@ -589,6 +589,7 @@
     <string name="diag_bwp_rbs">RB %1$d · %2$d RBs</string>
     <string name="diag_max_dl_layers">Max DL layers</string>
     <string name="diag_last_nr_rar_ta">Last NR RAR TA</string>
+    <string name="diag_last_lte_rar_ta">Last LTE RAR TA</string>
     <string name="diag_parameter">Parameter</string>
     <string name="diag_uplink">Uplink</string>
     <string name="diag_downlink">Downlink</string>

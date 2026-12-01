@@ -108,9 +108,12 @@ private val recordNames = mapOf(
     "ims_session" to "IMS Session",
     "ims_media" to "RTP / RTCP",
     "sip" to "IMS SIP",
+    "nr_rach" to "NR RACH",
+    "lte_rach" to "LTE RACH",
 )
 
 private val fieldLabels = mapOf(
+    "sim" to "SIM",
     "rat" to "RAT", "pci" to "Physical Cell ID", "arfcn" to "ARFCN", "earfcn" to "EARFCN",
     "ul_earfcn" to "UL EARFCN", "ul_arfcn" to "UL ARFCN", "band" to "Band",
     "freq_mhz" to "Frequency", "ssb_arfcn" to "SSB ARFCN", "dl_arfcn" to "DL ARFCN",
@@ -199,21 +202,30 @@ private val nasNames = mapOf(
     "ESM 0xCD" to "Deactivate EPS Bearer Request",
 )
 
-internal fun DiagRecord.title(): String = data.optString("display_msg").ifBlank {
-    data.optString("msg").let { nasNames[it] ?: it }
-}.ifBlank {
-    data.optString("event").ifBlank {
-        data.optString("method").ifBlank {
-            if (type == "sip") {
-                val status = data.optInt("status", -1)
-                val reason = data.optString("reason")
-                when {
-                    status >= 0 && reason.isNotBlank() -> "SIP $status $reason"
-                    status >= 0 -> "SIP $status"
-                    else -> recordNames[type] ?: type
-                }
-            } else if (type == "rrc" && data.optString("ch") !in setOf("", "?")) data.optString("ch")
-            else recordNames[type] ?: type
+internal fun DiagRecord.title(): String = when {
+    /* L3 measurement events in the drive-test vocabulary (walktour's
+       "NR EVENT A3"): a fired report names its trigger, a config names
+       the event it arms. */
+    type == "event" && data.optString("event") == "meas_config" ->
+        MeasEventName.name(data.optString("meas_event")) ?: "MeasConfig"
+    type == "event" && data.optString("event") == "mr_trigger" ->
+        MeasEventName.name(data.optString("report")) ?: data.optString("display_msg")
+    else -> data.optString("display_msg").ifBlank {
+        data.optString("msg").let { nasNames[it] ?: it }
+    }.ifBlank {
+        data.optString("event").ifBlank {
+            data.optString("method").ifBlank {
+                if (type == "sip") {
+                    val status = data.optInt("status", -1)
+                    val reason = data.optString("reason")
+                    when {
+                        status >= 0 && reason.isNotBlank() -> "SIP $status $reason"
+                        status >= 0 -> "SIP $status"
+                        else -> recordNames[type] ?: type
+                    }
+                } else if (type == "rrc" && data.optString("ch") !in setOf("", "?")) data.optString("ch")
+                else recordNames[type] ?: type
+            }
         }
     }
 }
