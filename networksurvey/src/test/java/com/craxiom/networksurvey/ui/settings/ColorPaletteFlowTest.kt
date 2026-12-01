@@ -199,7 +199,12 @@ class ColorPaletteFlowTest {
         val context = activity.applicationContext
         var iconTint = Color.Unspecified
         var expectedColor = Color.Unspecified
+        val frameClock = BroadcastFrameClock()
+        val recomposer = Recomposer(Dispatchers.Main.immediate)
+        val recomposition = CoroutineScope(Dispatchers.Main.immediate + frameClock)
+            .launch(start = CoroutineStart.UNDISPATCHED) { recomposer.runRecomposeAndApplyChanges() }
         val view = ComposeView(activity).apply {
+            setParentCompositionContext(recomposer)
             setContent {
                 NsTheme(dynamicColor = false) {
                     expectedColor = MaterialTheme.colorScheme.onBackground
@@ -218,14 +223,14 @@ class ColorPaletteFlowTest {
             ThemePref.set(context, ThemePref.MODE_LIGHT)
             ThemePref.apply(context)
             activity.setContentView(view)
-            settle(activity)
+            settle(activity, frameClock)
             assertEquals(expectedColor, iconTint)
             assertTrue(rendersColor(activity, expectedColor))
 
             val lightColor = expectedColor
             ThemePref.set(context, ThemePref.MODE_DARK)
             ThemePref.apply(context)
-            settle(activity)
+            settle(activity, frameClock)
             assertNotEquals(lightColor, expectedColor)
             assertEquals(expectedColor, iconTint)
             assertTrue(rendersColor(activity, expectedColor))
@@ -233,6 +238,8 @@ class ColorPaletteFlowTest {
             PreferenceManager.getDefaultSharedPreferences(context).edit().clear().commit()
             ThemePref.apply(context)
             controller.pause().stop().destroy()
+            recomposer.cancel()
+            recomposition.cancel()
         }
     }
 

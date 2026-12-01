@@ -1,6 +1,5 @@
 package com.craxiom.networksurvey.ui.bandlock
 
-import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -52,7 +51,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -75,13 +73,11 @@ import com.craxiom.networksurvey.R
 import com.craxiom.networksurvey.ui.common.AppDialog
 import top.yukonga.miuix.kmp.basic.Scaffold
 import com.craxiom.networksurvey.ui.main.appbar.TitleBar
-import com.craxiom.networksurvey.ui.rootdiag.DiagRecord
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagStatus
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagViewModel
 import com.craxiom.networksurvey.ui.theme.LocalInterfaceStyle
 import com.craxiom.networksurvey.util.FramePerformanceDiagnostics
 import androidx.compose.ui.res.stringResource
-import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -99,7 +95,6 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, model: BandLockViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
     val qmi by model.qmi.collectAsStateWithLifecycle()
-    val signal by rootDiag.signal.collectAsStateWithLifecycle()
     val interfaceStyle = LocalInterfaceStyle.current
     DisposableEffect(model) {
         onDispose { model.releaseSession() }
@@ -108,12 +103,6 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
     DisposableEffect(Unit) {
         FramePerformanceDiagnostics.tag("band_lock")
         onDispose { FramePerformanceDiagnostics.tag("") }
-    }
-    val now by produceState(SystemClock.elapsedRealtime()) {
-        while (true) {
-            delay(1_000)
-            value = SystemClock.elapsedRealtime()
-        }
     }
     var radio by rememberSaveable { mutableStateOf(LockRadio.Lte) }
     var target by rememberSaveable { mutableStateOf(LockTarget.Bands) }
@@ -135,10 +124,7 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
     var confirmation by remember { mutableStateOf("") }
     var consoleText by rememberSaveable { mutableStateOf("") }
     val consoleValid = runCatching { BandLockCommand.console(consoleText) }.getOrNull()
-    /* Hysteresis for the serving line: keep rendering the last valid record up
-     * to 60 s so sparse DIAG serving heartbeats do not flash the row empty
-     * every second-tick when the 15 s freshness window expires in between. */
-    var heldServing by remember { mutableStateOf<DiagRecord?>(null) }
+    val serving by rememberBandLockServingCell(rootDiag.signal, radio)
     val busy = state.busy || qmi.busy
     val legacyEnabled = !busy && (
         state.availability == LockAvailability.Ready ||
@@ -160,20 +146,6 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
         LockTarget.Cell -> R.string.lock_cell
     })
     val radioLabel = if (radio == LockRadio.Lte) "LTE" else "NR"
-    val freshServing = signal.records.filter {
-        it.type == "serving" && it.data.optString("rat") == radioLabel &&
-            now - it.receivedAt in 0..15_000 && it.data.optLong("seen_age_ms", 20_001) <= 15_000
-    }.maxByOrNull { it.receivedAt }?.takeIf {
-        signal.status == RootDiagStatus.Running && it.data.optInt("pci", -1) in 0..radio.maxPci &&
-            it.data.optInt("arfcn", -1) in 0..radio.maxChannel
-    }
-    if (freshServing != null) heldServing = freshServing
-    val serving = freshServing?.data ?: heldServing?.takeIf {
-        signal.status == RootDiagStatus.Running && it.data.optString("rat") == radioLabel &&
-            now - it.receivedAt <= 60_000 &&
-            it.data.optInt("pci", -1) in 0..radio.maxPci &&
-            it.data.optInt("arfcn", -1) in 0..radio.maxChannel
-    }?.data
     val summary = when (target) {
         LockTarget.Bands -> "$radioLabel · $bands"
         LockTarget.Frequency -> "$radioLabel · ARFCN $channel" + if (radio == LockRadio.Nr) " · $scs kHz" else ""
@@ -219,7 +191,7 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
                         LockIconButton(R.string.lock_refresh, Icons.Rounded.Refresh, !busy) {
                             model.checkPreferred(
                                 preferDiag = preferDiag,
-                                collectorRunning = signal.status == RootDiagStatus.Running,
+                                collectorRunning = rootDiag.signal.value.status == RootDiagStatus.Running,
                                 beforeDiag = rootDiag::acquireBandLockDiag,
                                 afterDiag = rootDiag::releaseBandLockDiag,
                             )
@@ -306,10 +278,10 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
                                     Text(serving?.let {
                                         listOfNotNull(
                                             radioLabel,
-                                            it.optInt("band", 0).takeIf { band -> band > 0 }?.let { band ->
+                                            it.band.takeIf { band -> band > 0 }?.let { band ->
                                                 "${if (radio == LockRadio.Lte) "B" else "n"}$band"
                                             },
-                                            "ARFCN ${it.optInt("arfcn")}", "PCI ${it.optInt("pci")}",
+                                            "ARFCN ${it.channel}", "PCI ${it.pci}",
                                         ).joinToString(" · ")
                                     } ?: stringResource(R.string.lock_current_unavailable),
                                         style = MaterialTheme.typography.bodySmall,
@@ -319,12 +291,12 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
                                     !busy && serving != null) {
                                     serving?.let {
                                         if (radio == LockRadio.Lte) {
-                                            lteChannel = it.optInt("arfcn").toString()
-                                            ltePci = it.optInt("pci").toString()
+                                            lteChannel = it.channel.toString()
+                                            ltePci = it.pci.toString()
                                         } else {
-                                            nrChannel = it.optInt("arfcn").toString()
-                                            nrPci = it.optInt("pci").toString()
-                                            nrBand = it.optInt("band", 0).takeIf { band -> band > 0 }?.toString().orEmpty()
+                                            nrChannel = it.channel.toString()
+                                            nrPci = it.pci.toString()
+                                            nrBand = it.band.takeIf { band -> band > 0 }?.toString().orEmpty()
                                         }
                                     }
                                 }
@@ -521,7 +493,7 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
                 model.runPreferred(
                     action,
                     preferDiag = preferDiag,
-                    collectorRunning = signal.status == RootDiagStatus.Running,
+                    collectorRunning = rootDiag.signal.value.status == RootDiagStatus.Running,
                     onModemRestartRequested = rootDiag::recoverAfterModemRestart,
                     beforeDiag = rootDiag::acquireBandLockDiag,
                     afterDiag = rootDiag::releaseBandLockDiag,
@@ -572,7 +544,7 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
             confirmEnabled = !busy,
             onConfirm = {
                 model.retryPendingWithDiag(
-                    collectorRunning = signal.status == RootDiagStatus.Running,
+                    collectorRunning = rootDiag.signal.value.status == RootDiagStatus.Running,
                     onModemRestartRequested = rootDiag::recoverAfterModemRestart,
                     beforeDiag = rootDiag::acquireBandLockDiag,
                     afterDiag = rootDiag::releaseBandLockDiag,

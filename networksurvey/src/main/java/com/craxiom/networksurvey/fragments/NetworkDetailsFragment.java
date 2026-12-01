@@ -157,7 +157,8 @@ public class NetworkDetailsFragment extends AServiceDataFragment implements ICel
         }
         CellularDetailsCompose.setContent(binding.cellularDetailsComposeView, viewModel, chartViewModel,
                 this::showNrDetailsInfoDialog,
-                parent instanceof MainCellularFragment ? ((MainCellularFragment) parent).getTopBarScroll() : null);
+                parent instanceof MainCellularFragment ? ((MainCellularFragment) parent).getTopBarScroll() : null,
+                parent instanceof MainCellularFragment ? ((MainCellularFragment) parent).getDetailsVisible() : null);
 
         return binding.getRoot();
     }

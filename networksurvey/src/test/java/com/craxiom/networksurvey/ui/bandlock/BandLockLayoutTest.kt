@@ -151,7 +151,11 @@ class BandLockLayoutTest {
             settle()
             click("高级")
             capture("lock-advanced-amoled")
-            assertTrue(root().findLabel("命令控制台") != null)
+            assertTrue(
+                root().allNodes().mapNotNull { it.config.getOrNull(SemanticsProperties.Text) }
+                    .joinToString("\n"),
+                root().findLabel("命令控制台") != null,
+            )
             assertTrue(root().findLabel("执行记录") != null)
             assertTrue(
                 "Browsing and editing must not probe or write the modem",
@@ -193,10 +197,17 @@ class BandLockLayoutTest {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(24))
             clock.sendFrame(SystemClock.uptimeMillis() * 1_000_000)
         }
+        // Lazy layout can defer work until draw; finish that traversal before reading semantics.
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            decor.draw(Canvas(bitmap))
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     private fun capture(activity: ComponentActivity, name: String, width: Int, height: Int) {
-        val directory = System.getProperty("ui.preview.output") ?: return
+        val directory = System.getProperty("ui.preview.output", "build/reports/band-lock-rendering")
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         try {
             activity.window.decorView.draw(Canvas(bitmap))

@@ -47,6 +47,17 @@ public class MainCellularFragment extends AServiceDataFragment
     private final FragmentTopBarScroll topBarScroll = new FragmentTopBarScroll();
 
     private final MutableLiveData<CellularViewModel> cellularModel = new MutableLiveData<>();
+    private final MutableLiveData<Boolean> detailsVisible = new MutableLiveData<>(false);
+
+    public LiveData<Boolean> getDetailsVisible()
+    {
+        return detailsVisible;
+    }
+
+    public void setDetailsVisible(boolean visible)
+    {
+        if (!Boolean.valueOf(visible).equals(detailsVisible.getValue())) detailsVisible.setValue(visible);
+    }
 
     public LiveData<CellularViewModel> getCellularModel()
     {
