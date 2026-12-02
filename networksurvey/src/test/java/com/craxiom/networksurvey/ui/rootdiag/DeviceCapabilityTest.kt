@@ -86,6 +86,7 @@ class DeviceCapabilityTest {
         assertTrue(DeviceCapabilities.displayUsesDiag(2, "LTE", true, simTagged = true))
         assertFalse(DeviceCapabilities.displayUsesDiag(2, "NR", false, simTagged = true))
         assertFalse(DeviceCapabilities.displayUsesDiag(2, "GSM", true, simTagged = true))
+        assertFalse(DeviceCapabilities.displayUsesDiag(2, "NR", true, simTagged = true, simMappingReady = false))
     }
 
     @Test

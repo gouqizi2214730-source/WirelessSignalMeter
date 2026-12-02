@@ -204,6 +204,26 @@ static int open_service(uint32_t service, int *fd, struct sockaddr_qrtr *server)
     return 0;
 }
 
+static int read_sim_mapping(struct qp_sim_mapping *mapping) {
+    int fd = -1;
+    struct sockaddr_qrtr server;
+    if (open_service(QMI_UIM_SERVICE, &fd, &server)) {
+        printf("STEP sim-map=uim_unavailable\n");
+        return 0;
+    }
+    uint8_t buf[QMI_MAX];
+    int n = (int)qp_uim_get_card_status(buf, 899), reply = 0;
+    int error = qmi_exchange(fd, buf, n, &reply);
+    close(fd);
+    if (error || !qp_uim_sim_mapping(buf, (size_t)reply, mapping)) {
+        printf("STEP sim-map=%s\n", error ? strerror(error) : "unverified");
+        return 0;
+    }
+    printf("SIM_MAP primary_slot=%d secondary_slot=%d\n",
+        mapping->primary_slot, mapping->secondary_slot);
+    return 1;
+}
+
 /* Print decoded system selection preference TLVs (shared by bands-get and
  * post-SET readback so logs always show readable band lists and NR domains). */
 static void print_ssp_state(const char *tag, const uint8_t *buf, size_t len) {
@@ -360,12 +380,19 @@ static int run_lock_command(int argc, char **argv, int sim) {
         if (dms >= 0) close(dms);
         return 3;
     }
-    /* Dual SIM: bind this NAS client to the requested subscription before any
-     * request. Fail closed: a lock must never land on the other card. DMS
-     * band capability is modem-wide and needs no binding. */
+    /* Resolve the Android-selected slot afresh before binding this NAS client.
+     * DMS capability is modem-wide; no write may guess primary == slot 1. */
     if (need_nas && sim > 0) {
+        struct qp_sim_mapping mapping;
+        int subscription = read_sim_mapping(&mapping) ? qp_subscription_for_slot(&mapping, sim) : 0;
+        if (!subscription) {
+            printf("QMI %s fail=sim_bind\n", cmd);
+            close(sd);
+            if (dms >= 0) close(dms);
+            return 9;
+        }
         uint8_t bind[QMI_MAX];
-        int bn = (int)qp_nas_bind_subscription(bind, 900, sim);
+        int bn = (int)qp_nas_bind_subscription(bind, 900, subscription);
         int breply = 0;
         int te = nas_exchange(sd, bind, bn, &breply);
         uint16_t berr = 0;
@@ -379,7 +406,7 @@ static int run_lock_command(int argc, char **argv, int sim) {
             if (dms >= 0) close(dms);
             return 9;
         }
-        printf("STEP sim-bind=ok sim=%d\n", sim);
+        printf("STEP sim-bind=ok sim=%d subscription=%d\n", sim, subscription);
     }
 
     uint8_t buf[QMI_MAX];
@@ -704,6 +731,12 @@ int main(int argc, char **argv) {
         for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
         argc -= 2;
         break;
+    }
+    if (argc == 2 && !strcmp(argv[1], "sim-map")) {
+        struct qp_sim_mapping mapping;
+        int ok = read_sim_mapping(&mapping);
+        printf("VERDICT %s\n", ok ? "ok" : "fail");
+        return ok ? 0 : 9;
     }
     if (argc >= 2 && is_lock_command(argv[1])) return run_lock_command(argc, argv, sim);
     uint32_t service = argc >= 2 ? (uint32_t)strtoul(argv[1], NULL, 0) : QMI_NAS_SERVICE;

@@ -31,6 +31,7 @@ import com.craxiom.networksurvey.services.CaptureServiceNotification
 import com.craxiom.networksurvey.services.RootDiagCollectorService
 import com.craxiom.networksurvey.ui.bandlock.BandLockProfile
 import com.craxiom.networksurvey.ui.bandlock.LockSupportLevel
+import com.craxiom.networksurvey.ui.bandlock.QmiLockRunner
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
@@ -44,6 +45,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -149,7 +153,7 @@ internal data class RootSignalState(
     val hasModemPackets: Boolean = false,
     val modemWaitTimedOut: Boolean = false,
     val lastNeighborMeasurementAt: Map<String, Long> = emptyMap(),
-    /* 0 follows the live serving cell; 1/2 pins the selected subscription. */
+    /* DCI subscription: 0 untagged, 1/2 mapped, -1 unresolved (never another SIM). */
     val selectedSim: Int = 0,
     /* The collector's DCI extended header names each record's subscription. */
     val simTagged: Boolean = false,
@@ -157,6 +161,7 @@ internal data class RootSignalState(
     fun hasLiveServingCell(protocol: String?, now: Long): Boolean =
         status == RootDiagStatus.Running && records.any { record ->
             if (record.type != "serving" || record.id in cachedMeasureIds) return@any false
+            if (selectedSim == -1 || selectedSim > 0 && record.data.diagSim() != selectedSim) return@any false
             val rat = record.data.optString("rat")
             val age = record.data.optLong("seen_age_ms", -1)
             (protocol == null || protocol == rat) &&
@@ -216,12 +221,49 @@ class RootDiagViewModel internal constructor(
 
     init {
         SimSelection.init(application)
+        viewModelScope.launch {
+            combine(SimSelection.target, SimSelection.bindings, simTags) { _, _, tagged ->
+                SimSelection.diagnosticSim(tagged) to tagged
+            }.distinctUntilChanged().collect { (sim, tagged) ->
+                val old = signalState.value
+                signalState.value = old.copy(selectedSim = sim, simTagged = tagged,
+                    nrCarriers = old.nrCarriers.takeIf { sim == old.selectedSim }.orEmpty())
+            }
+        }
+        viewModelScope.launch {
+            combine(SimSelection.target, simTags) { target, tagged -> target to tagged }
+                .collectLatest { (target, tagged) ->
+                    if (!tagged || target.slot !in 1..2 || target.count == 0) {
+                        SimSelection.updateBindings(null)
+                        return@collectLatest
+                    }
+                    val runner = QmiLockRunner(
+                        helper = { File(app.applicationInfo.nativeLibraryDir, "libwireless_qmi_probe.so") },
+                    )
+                    while (isActive) {
+                        val mapping = try {
+                            runner.run(listOf("sim-map"), timeoutMs = 12_000)
+                                .takeIf { it.accepted }?.output?.let(ModemSimBindings::parse)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: IOException) {
+                            null
+                        }
+                        if (SimSelection.target.value == target) SimSelection.updateBindings(mapping)
+                        AppLogger.i(AppLogger.BAND_LOCK_TAG,
+                            "sim_mapping slot=${target.slot} sub=${target.subscriptionId} mapping=$mapping")
+                        delay(30_000)
+                    }
+                }
+        }
     }
 
-    /** Signal page's top-right SIM button: 0 = follow, 1/2 = a subscription. */
-    internal fun selectSim(slot: Int) {
-        SimSelection.set(app, slot)
-        signalState.value = signalState.value.copy(selectedSim = SimSelection.slot.value, simTagged = simTags.value)
+    internal fun selectSim(slot: Int, subscriptionId: Int?, count: Int, topology: String) {
+        SimSelection.set(app, slot, subscriptionId, count, topology)
+        val sim = SimSelection.diagnosticSim(simTags.value)
+        val previous = signalState.value
+        signalState.value = previous.copy(selectedSim = sim, simTagged = simTags.value,
+            nrCarriers = previous.nrCarriers.takeIf { sim == previous.selectedSim }.orEmpty())
     }
     private val signalingState = MutableStateFlow<List<DiagRecord>>(emptyList())
     internal val signaling = signalingState.asStateFlow()
@@ -248,9 +290,17 @@ class RootDiagViewModel internal constructor(
     private val qmdlExport = MutableStateFlow<Int?>(null)
     private var lastQmdlStatus: JSONObject? = null
     internal val qmdlExportProgress = qmdlExport.asStateFlow()
-    private val nrChart = CellularChartViewModel()
-    private val lteChart = CellularChartViewModel()
-    internal fun chartFor(rat: String) = if (rat == "NR") nrChart else lteChart
+    private val charts = java.util.concurrent.ConcurrentHashMap<String, CellularChartViewModel>()
+    internal fun chartFor(rat: String, sim: Int): CellularChartViewModel {
+        val bindings = SimSelection.bindings.value
+        val slot = when (sim) {
+            1 -> bindings?.primarySlot
+            2 -> bindings?.secondarySlot
+            else -> null
+        }
+        val key = "${SimSelection.target.value.topology}:${slot?.let { "slot$it" } ?: "diag$sim"}:$rat"
+        return charts.getOrPut(key) { CellularChartViewModel() }
+    }
     // NAS/IMS configuration changes infrequently. Screen lock must not restart a collector that is still alive.
     private val lastConfiguration = linkedMapOf<String, DiagRecord>()
     private val lastMeasurements = mutableMapOf<String, DiagRecord>()
@@ -637,8 +687,7 @@ class RootDiagViewModel internal constructor(
         }
     }
 
-    internal suspend fun exportSignalingTranscript(uri: Uri) {
-        val records = signalingState.value
+    internal suspend fun exportSignalingTranscript(uri: Uri, records: List<DiagRecord> = signalingState.value) {
         if (records.isEmpty()) throw IOException("No signaling records")
         val transcript = buildSignalingTranscript(records)
         withContext(Dispatchers.IO) {
@@ -1334,7 +1383,6 @@ class RootDiagViewModel internal constructor(
                 hadBeenRunning = true
                 restartAttempt = 0
             }
-            val selectedSlot = SimSelection.slot.value
             val radioSim = displaySim()
             val carriers = if (status == RootDiagStatus.Running) nrCarriersBySim[radioSim]?.snapshot(now).orEmpty() else emptyList()
             val retained = carriers.count { it.lastObservation() }
@@ -1358,32 +1406,29 @@ class RootDiagViewModel internal constructor(
                 modemWaitTimedOut = status == RootDiagStatus.Running && !hasModemPackets &&
                     readyAt?.let { now - it >= MODEM_WAIT_TIMEOUT } == true,
                 lastNeighborMeasurementAt = lastNeighborMeasurementAt.toMap(),
-                selectedSim = if (simTags.value) selectedSlot else 0,
+                selectedSim = radioSim,
                 simTagged = simTags.value,
             )
         }
 
-        /* The subscription the signal page shows: the pinned SIM when the router
-           tags records per subscription (status.dci_sim_tags) and that SIM has a
-           serving cell, otherwise the newest serving record's SIM. */
         private fun displaySim(): Int {
             val servingRows = metrics.values.filter { it.type == "serving" }
             val autoSim = servingRows.maxByOrNull { it.id }?.data?.diagSim() ?: 0
-            return SimSelection.resolve(simTags.value, SimSelection.slot.value, autoSim) { sim ->
-                servingRows.any { it.data.diagSim() == sim }
-            }
+            return SimSelection.resolve(simTags.value, SimSelection.diagnosticSim(simTags.value), autoSim)
         }
 
         private fun publishCharts() {
-            val radioSim = displaySim()
             for (rat in listOf("NR", "LTE")) {
-                val record = metrics.values.filter {
-                    it.type == "serving" && it.data.optString("rat") == rat &&
-                        (radioSim == 0 || it.data.diagSim() == radioSim)
-                }.maxByOrNull { it.id } ?: continue
-                if (lastChartRecords.put(rat, record.id) != record.id) {
-                    val protocol = if (rat == "NR") CellularProtocol.NR else CellularProtocol.LTE
-                    chartFor(rat).recordSignal(protocol, record.data.optDouble("rsrp").takeIf { it.isFinite() }?.toInt())
+                val perSim = metrics.values.filter {
+                    it.type == "serving" && it.data.optString("rat") == rat
+                }.groupBy { it.data.diagSim() }
+                for ((sim, rows) in perSim) {
+                    val record = rows.maxByOrNull { it.id } ?: continue
+                    if (lastChartRecords.put("$sim:$rat", record.id) != record.id) {
+                        val protocol = if (rat == "NR") CellularProtocol.NR else CellularProtocol.LTE
+                        chartFor(rat, sim).recordSignal(protocol,
+                            record.data.optDouble("rsrp").takeIf { it.isFinite() }?.toInt())
+                    }
                 }
             }
         }

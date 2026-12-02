@@ -29,6 +29,8 @@ enum {
     QMI_NAS_BIND_SUBSCRIPTION = 0x0045, /* per-client: later NAS requests target this SIM */
     QMI_DMS_SERVICE = 0x02,
     QMI_DMS_GET_BANDS = 0x0045,
+    QMI_UIM_SERVICE = 0x0B,
+    QMI_UIM_GET_CARD_STATUS = 0x002F,
 };
 
 /* TLV ids are per NAS message, not global. */
@@ -60,7 +62,7 @@ enum {
     QP_TLV_NR_GET_MULTI = 0x13,        /* multi-PCI lock (layout not decoded) */
     QP_TLV_NR_GET_GNB = 0x14,          /* count:u8 + count*gnb_id:u64 [+ id_bits:u8] */
     /* 0x0045 (bind subscription). */
-    QP_TLV_BIND_SUB = 0x01,            /* u8: 0 primary (SIM1), 1 secondary (SIM2) */
+    QP_TLV_BIND_SUB = 0x01,            /* u8: 0 primary, 1 secondary; not physical slots */
 };
 
 static inline void qp_put16(uint8_t *p, uint32_t v) {
@@ -303,7 +305,7 @@ enum { QP_NR_LOCK_PCI = 0, QP_NR_LOCK_ARFCN = 1, QP_NR_LOCK_NONE = 2, QP_NR_LOCK
 /* Lock type from a successful 0x010F reply (TLV 0x10), or -1 when absent. */
 static inline int qp_nr_lock_type(const uint8_t *p, size_t n);
 
-/* Bind this NAS client to SIM 1 or 2 (subscription 0/1). The binding lives
+/* Bind this NAS client to primary or secondary (subscription 0/1). The binding lives
  * with the client connection, so a one-shot probe binds once after connect.
  * Returns 0 for a SIM outside 1..2. */
 static inline size_t qp_nas_bind_subscription(uint8_t *out, uint32_t txn, int sim) {
@@ -379,6 +381,59 @@ static inline int qp_nr_lock_type(const uint8_t *p, size_t n) {
     uint16_t len = 0;
     if (!qp_find_tlv(p, n, QP_TLV_NR_GET_TYPE, &v, &len) || len != 4) return -1;
     return (int)qp_read32(v);
+}
+
+struct qp_sim_mapping {
+    int primary_slot;    /* 1-based UIM card slot; zero means no GW session. */
+    int secondary_slot;
+};
+
+static inline size_t qp_uim_get_card_status(uint8_t *out, uint32_t txn) {
+    return qp_finish(out, qp_req_hdr(out, txn, QMI_UIM_GET_CARD_STATUS));
+}
+
+/* Each GW session index is (slot << 8) | application (little endian).
+ * 0xffff denotes an absent session; a slot is not a NAS subscription number. */
+static inline int qp_uim_sim_mapping(const uint8_t *p, size_t n, struct qp_sim_mapping *out) {
+    const uint8_t *v = NULL;
+    uint16_t length = 0, error = 0;
+    if (n < QMI_HEADER || p[0] != QMI_TYPE_RESP ||
+        qp_read16(p + 3) != QMI_UIM_GET_CARD_STATUS ||
+        qp_read_result(p, n, &error) != QP_SUCCESS ||
+        !qp_find_tlv(p, n, 0x10, &v, &length) || length < 9) return 0;
+    uint16_t primary = qp_read16(v), secondary = qp_read16(v + 4);
+    int first = primary == 0xffff ? 0 : (primary >> 8) + 1;
+    int second = secondary == 0xffff ? 0 : (secondary >> 8) + 1;
+    if (first > 2 || second > 2 || first > v[8] || second > v[8] ||
+        (first != 0 && first == second) || (!first && !second)) return 0;
+    int primary_valid = primary == 0xffff, secondary_valid = secondary == 0xffff;
+    size_t pos = 9;
+    for (unsigned card = 0; card < v[8]; card++) {
+        if (pos + 6 > length) return 0;
+        int present = v[pos] == 1;
+        unsigned applications = v[pos + 5];
+        pos += 6;
+        for (unsigned app = 0; app < applications; app++) {
+            /* Six status bytes, AID length + bytes, and seven PIN bytes. */
+            if (pos + 7 > length) return 0;
+            size_t application_length = 14u + v[pos + 6];
+            if (pos + application_length > length) return 0;
+            if (present && first == (int)card + 1 && (primary & 0xff) == app) primary_valid = 1;
+            if (present && second == (int)card + 1 && (secondary & 0xff) == app) secondary_valid = 1;
+            pos += application_length;
+        }
+    }
+    if (!primary_valid || !secondary_valid || pos != length) return 0;
+    out->primary_slot = first;
+    out->secondary_slot = second;
+    return 1;
+}
+
+static inline int qp_subscription_for_slot(const struct qp_sim_mapping *mapping, int slot) {
+    if (slot < 1 || slot > 2) return 0;
+    if (slot == mapping->primary_slot) return 1;
+    if (slot == mapping->secondary_slot) return 2;
+    return 0;
 }
 
 #endif

@@ -87,7 +87,7 @@
     <string name="lock_qmi_lte_not_applied">基带已确认写入，但 LTE 频段掩码仍保持原值，锁定未真正生效。请查看执行记录后再决定是否依赖该锁定。</string>
     <string name="lock_target_sim">目标卡：SIM %1$d（在信号页右上角切卡）</string>
     <string name="lock_qmi_sim_bind_failed">基带拒绝将 QMI NAS 绑定到 SIM %1$d，未执行任何写入。</string>
-    <string name="lock_diag_sim2_unsupported">DIAG 通道无法指定 SIM 2，请改用 QMI 通道，或切换到 SIM 1。</string>
+    <string name="lock_diag_sim2_unsupported">DIAG 通道无法确认当前选卡，请改用 QMI 通道。</string>
     <string name="lock_current_cell">当前驻留小区</string>
     <string name="lock_current_unavailable">暂无近期 DIAG 驻留测量</string>
     <string name="lock_use_current_cell">填入当前小区</string>

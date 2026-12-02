@@ -260,10 +260,10 @@ static struct code_stat g_stats[MAX_CODES];
 static int g_nstats;
 static unsigned long g_total_pkts;
 static atomic_ulong g_dci_callbacks, g_dci_bad_frames;
-/* Dual SIM: with the DCI extended header (diag_dci_set_version 1) every log
-   names its subscription (1 = SIM 1, 2 = SIM 2). Without the header everything
-   is SIM 1, exactly as before. */
+/* The DCI extended header names the primary/secondary modem subscription,
+   not an Android card slot. Android resolves the slots through UIM. */
 static int g_sim_tags;             /* the extended header was granted */
+static atomic_ulong g_sim_tagged_logs;
 static int g_cur_sim;              /* SIM index of the record being decoded */
 static unsigned long g_sim_pkts[2];
 static atomic_int g_events_enabled = ATOMIC_VAR_INIT(0);
@@ -6454,6 +6454,7 @@ static void on_log(unsigned char *ptr, int len) {
             ext = 12;
             if (sub < 1 || sub > DIAG_SIM_COUNT) break;
             sim = sub - 1;
+            atomic_fetch_add_explicit(&g_sim_tagged_logs, 1, memory_order_relaxed);
         }
         int rl = rd16(ptr + pos + ext);
         if (rl < 12 || rl > len - pos - ext) break;
@@ -6680,7 +6681,8 @@ static void emit_status_locked(const char *state, int rc) {
     }
     if (g_dci_setver_rc != -1) {
         jb_add(&j, ",\"dci_sim_tags\":%s,\"dci_setver_rc\":%d,\"dci_sim1_pkts\":%lu,\"dci_sim2_pkts\":%lu",
-               g_sim_tags ? "true" : "false", g_dci_setver_rc, g_sim_pkts[0], g_sim_pkts[1]);
+               g_sim_tags && atomic_load_explicit(&g_sim_tagged_logs, memory_order_relaxed) > 0 ? "true" : "false",
+               g_dci_setver_rc, g_sim_pkts[0], g_sim_pkts[1]);
     }
     if (g_base_mask.count)
         jb_add(&j, ",\"dci_base_mask\":{\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d}",

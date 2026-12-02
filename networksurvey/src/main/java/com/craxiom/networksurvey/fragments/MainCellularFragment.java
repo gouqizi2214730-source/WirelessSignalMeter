@@ -28,8 +28,11 @@ import com.craxiom.networksurvey.fragments.model.CellularViewModel;
 import com.craxiom.networksurvey.services.NetworkSurveyService;
 import com.craxiom.networksurvey.services.controller.CellularController;
 import com.craxiom.networksurvey.ui.main.appbar.FragmentTopBarScroll;
+import com.craxiom.networksurvey.ui.rootdiag.SimSelection;
 
 import java.util.List;
+import java.util.ArrayList;
+import java.util.Comparator;
 
 
 /**
@@ -86,6 +89,9 @@ public class MainCellularFragment extends AServiceDataFragment
 
     public void setSimSwitchCallback(OnSimSwitchCallback callback) {
         this.simSwitchCallback = callback;
+        if (callback != null && getSimCount() > 0) {
+            callback.onSimSwitched(currentSimIndex, getSimCount(), getCurrentSimLabel());
+        }
     }
 
     public FragmentTopBarScroll getTopBarScroll() {
@@ -120,12 +126,21 @@ public class MainCellularFragment extends AServiceDataFragment
         return activeSubscriptionInfoList.get(index).getSimSlotIndex();
     }
 
+    public String getSimTopology() {
+        if (activeSubscriptionInfoList == null) return "";
+        return activeSubscriptionInfoList.stream()
+                .map(info -> info.getSimSlotIndex() + ":" + info.getSubscriptionId())
+                .sorted().collect(java.util.stream.Collectors.joining(","));
+    }
+
     /** 获取当前 SIM 标签 */
     public String getCurrentSimLabel() {
         if (activeSubscriptionInfoList == null || activeSubscriptionInfoList.isEmpty()) return "No SIM";
-        SubscriptionInfo subscription = activeSubscriptionInfoList.get(currentSimIndex);
+        int index = currentSimIndex;
+        if (index < 0 || index >= activeSubscriptionInfoList.size()) index = 0;
+        SubscriptionInfo subscription = activeSubscriptionInfoList.get(index);
         CharSequence carrier = subscription.getCarrierName();
-        String slotLabel = "SIM " + (currentSimIndex + 1);
+        String slotLabel = "SIM " + (subscription.getSimSlotIndex() + 1);
         if (carrier == null || carrier.length() == 0) return slotLabel;
         return activeSubscriptionInfoList.size() > 1 ? carrier + " · " + slotLabel : carrier.toString();
     }
@@ -240,8 +255,30 @@ public class MainCellularFragment extends AServiceDataFragment
 
     private void setActiveSubscriptions(List<SubscriptionInfo> subscriptions)
     {
-        activeSubscriptionInfoList = subscriptions == null ? List.of() : subscriptions;
+        final int previousSubscriptionId = getCurrentSubscriptionId();
+        List<SubscriptionInfo> normalized = subscriptions == null
+                ? new ArrayList<>()
+                : new ArrayList<>(subscriptions);
+        normalized.removeIf(info -> info == null);
+        normalized.sort(Comparator
+                .comparingInt(SubscriptionInfo::getSimSlotIndex)
+                .thenComparingInt(SubscriptionInfo::getSubscriptionId));
+        activeSubscriptionInfoList = normalized;
         if (currentSimIndex >= activeSubscriptionInfoList.size()) currentSimIndex = 0;
+        for (int i = 0; i < activeSubscriptionInfoList.size(); i++) {
+            if (activeSubscriptionInfoList.get(i).getSubscriptionId() == previousSubscriptionId) {
+                currentSimIndex = i;
+                break;
+            }
+        }
+        Context context = getContext();
+        int selectedSlot = context == null ? 0 : SimSelection.savedSlot(context);
+        for (int i = 0; i < activeSubscriptionInfoList.size(); i++) {
+            if (activeSubscriptionInfoList.get(i).getSimSlotIndex() + 1 == selectedSlot) {
+                currentSimIndex = i;
+                break;
+            }
+        }
     }
 
     /** 根据当前 SIM 索引创建/替换 NetworkDetailsFragment */
@@ -265,6 +302,7 @@ public class MainCellularFragment extends AServiceDataFragment
         args.putInt(NetworkDetailsFragment.UI_SUBSCRIPTION_ID_KEY, uiSubscriptionId);
         fragment.setArguments(args);
 
+        cellularModel.setValue(null);
         getChildFragmentManager().beginTransaction()
                 .replace(R.id.cellular_detail_container, fragment)
                 .commitAllowingStateLoss();

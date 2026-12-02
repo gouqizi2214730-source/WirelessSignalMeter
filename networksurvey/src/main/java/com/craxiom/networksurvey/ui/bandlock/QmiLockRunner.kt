@@ -14,11 +14,16 @@ import java.io.IOException
  */
 internal open class QmiLockRunner(
     private val helper: () -> File,
-    /* SIM 1/2 to bind the NAS client to (NAS 0x0045), 0 = modem default. */
+    /* Android slot, resolved through UIM before binding NAS. */
     private val sim: () -> Int = { 0 },
+    private val targetIsValid: (() -> Boolean)? = null,
 ) {
     open suspend fun run(arguments: List<String>, timeoutMs: Long = 25_000): QmiLockOutcome =
         withContext(Dispatchers.IO) {
+            if (targetIsValid?.invoke() == false) {
+                return@withContext QmiLockOutcome.read(9,
+                    "STEP sim-bind=inactive_subscription\nQMI ${arguments.first()} fail=sim_bind\n", arguments.first())
+            }
             val binary = helper()
             if (!binary.isFile) {
                 return@withContext QmiLockOutcome.unavailable()

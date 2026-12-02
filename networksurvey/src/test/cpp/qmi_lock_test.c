@@ -12,6 +12,13 @@ void *memset(void *p, int c, size_t n) {
     return p;
 }
 
+void *memcpy(void *dest, const void *source, size_t n) {
+    unsigned char *out = (unsigned char *)dest;
+    const unsigned char *in = (const unsigned char *)source;
+    for (size_t i = 0; i < n; i++) out[i] = in[i];
+    return dest;
+}
+
 #include "qmi_probe_msg.h"
 
 int _fltused = 0;
@@ -223,7 +230,7 @@ __declspec(dllexport) int test_qmi_lock(void) {
     CHECK(qp_find_tlv(ssp_resp, sr, QP_TLV_SSP_NR_SA_GET, &v, &len) == 1 && len == 64 && v[9] == 0x20);
     CHECK(qp_find_tlv(ssp_resp, sr, QP_TLV_SSP_NR_NSA_GET, &v, &len) == 1 && len == 64 && v[9] == 0x20);
 
-    /* NAS 0x0045 bind subscription: SIM1 -> 01 01 00 00, SIM2 -> 01 01 00 01. */
+    /* NAS 0x0045 uses primary/secondary, independently of card slot numbering. */
     n = qp_nas_bind_subscription(out, 900, 1);
     CHECK(n == 7 + 4);
     CHECK(out[0] == QMI_TYPE_REQ && qp_read16(out + 1) == 900);
@@ -262,5 +269,48 @@ __declspec(dllexport) int test_qmi_lock(void) {
     ng = qp_tlv(nr_get, ng, QP_TLV_NR_TYPE, nr_type, 4);
     qp_put16(nr_get + 5, (uint32_t)(ng - QMI_HEADER));
     CHECK(qp_nr_lock_type(nr_get, ng) == -1);
+
+    n = qp_uim_get_card_status(out, 899);
+    CHECK(n == QMI_HEADER && qp_read16(out + 3) == QMI_UIM_GET_CARD_STATUS);
+    /* UIM: primary GW on slot 2 app 0, secondary GW on slot 1 app 1. */
+    uint8_t uim[128];
+    uint8_t sessions[9 + 6 + 28 + 6 + 14] = {0x00, 0x01, 0xff, 0xff, 0x01, 0x00, 0xff, 0xff, 2};
+    sessions[9] = 1; sessions[14] = 2;  /* Present card 1, two applications. */
+    sessions[43] = 1; sessions[48] = 1; /* Present card 2, one application. */
+    r = qp_req_hdr(uim, 899, QMI_UIM_GET_CARD_STATUS);
+    uim[0] = QMI_TYPE_RESP;
+    r = qp_tlv(uim, r, 0x02, res, 4);
+    size_t session_at = r + 3;
+    r = qp_tlv(uim, r, 0x10, sessions, sizeof sessions);
+    qp_finish(uim, r);
+    struct qp_sim_mapping mapping;
+    CHECK(qp_uim_sim_mapping(uim, r, &mapping));
+    CHECK(qp_subscription_for_slot(&mapping, 1) == 2);
+    CHECK(qp_subscription_for_slot(&mapping, 2) == 1);
+    CHECK(qp_subscription_for_slot(&mapping, 0) == 0);
+    /* A slot-2-only installation can still be the primary NAS subscription. */
+    uim[session_at + 4] = 0xff; uim[session_at + 5] = 0xff;
+    CHECK(qp_uim_sim_mapping(uim, r, &mapping));
+    CHECK(qp_subscription_for_slot(&mapping, 1) == 0);
+    CHECK(qp_subscription_for_slot(&mapping, 2) == 1);
+    /* Missing, duplicate, out-of-range and truncated session mappings fail closed. */
+    uim[session_at] = 0xff; uim[session_at + 1] = 0xff;
+    CHECK(!qp_uim_sim_mapping(uim, r, &mapping));
+    uim[session_at] = 0; uim[session_at + 1] = 1;
+    uim[session_at + 4] = 0; uim[session_at + 5] = 1;
+    CHECK(!qp_uim_sim_mapping(uim, r, &mapping));
+    uim[session_at + 5] = 2;
+    CHECK(!qp_uim_sim_mapping(uim, r, &mapping));
+    uim[session_at + 4] = 0xff; uim[session_at + 5] = 0xff;
+    CHECK(!qp_uim_sim_mapping(uim, r - 1, &mapping));
+    /* A nonexistent app, absent card or truncated AID must not authorize writes. */
+    uim[session_at] = 1;
+    CHECK(!qp_uim_sim_mapping(uim, r, &mapping));
+    uim[session_at] = 0;
+    uim[session_at + 43] = 0;
+    CHECK(!qp_uim_sim_mapping(uim, r, &mapping));
+    uim[session_at + 43] = 1;
+    uim[session_at + 55] = 255;
+    CHECK(!qp_uim_sim_mapping(uim, r, &mapping));
     return 0;
 }

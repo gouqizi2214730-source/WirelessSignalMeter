@@ -56,8 +56,9 @@ internal object DeviceCapabilities {
         protocol: String?,
         diagLive: Boolean,
         simTagged: Boolean = false,
+        simMappingReady: Boolean = true,
     ): Boolean {
-        if (simCount > 1 && !simTagged) return false
+        if (simCount > 1 && (!simTagged || !simMappingReady)) return false
         return when (protocol) {
             "GSM", "UMTS", "CDMA" -> false
             "LTE", "NR" -> diagLive

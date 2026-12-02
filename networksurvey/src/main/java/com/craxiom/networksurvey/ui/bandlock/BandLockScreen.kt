@@ -96,7 +96,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, model: BandLockViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
     val qmi by model.qmi.collectAsStateWithLifecycle()
-    val selectedSim by SimSelection.slot.collectAsStateWithLifecycle()
+    val selectedSim by SimSelection.target.collectAsStateWithLifecycle()
     LaunchedEffect(selectedSim, state.busy, qmi.busy) {
         if (!state.busy && !qmi.busy) model.selectSim(selectedSim)
     }
@@ -128,6 +128,17 @@ internal fun BandLockScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit, mod
     var pending by remember { mutableStateOf<BandLockCommand?>(null) }
     var confirmation by remember { mutableStateOf("") }
     var consoleText by rememberSaveable { mutableStateOf("") }
+    var formSim by rememberSaveable { mutableStateOf("${selectedSim.topology}:${selectedSim.slot}:${selectedSim.subscriptionId}") }
+    LaunchedEffect(selectedSim) {
+        val key = "${selectedSim.topology}:${selectedSim.slot}:${selectedSim.subscriptionId}"
+        if (formSim != key) {
+            lteBands = ""; nrBands = ""; lteChannel = ""; nrChannel = ""
+            ltePci = ""; nrPci = ""; nrBand = ""
+            pending = null
+            networkMode = LockNetworkMode.Auto
+            formSim = key
+        }
+    }
     val consoleValid = runCatching { BandLockCommand.console(consoleText) }.getOrNull()
     val serving by rememberBandLockServingCell(rootDiag.signal, radio)
     val busy = state.busy || qmi.busy

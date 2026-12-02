@@ -38,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -68,6 +69,7 @@ import com.craxiom.networksurvey.ui.rootdiag.RootDiagStatus
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagViewModel
 import com.craxiom.networksurvey.ui.rootdiag.DeviceCapabilities
 import com.craxiom.networksurvey.ui.rootdiag.RootSignalScreen
+import com.craxiom.networksurvey.ui.rootdiag.SimSelection
 import com.craxiom.networksurvey.model.CellularProtocol
 import com.craxiom.networksurvey.update.UpdateChecker
 import com.craxiom.networksurvey.update.UpdateDialog
@@ -161,8 +163,9 @@ fun HomeScreen(
                     state = pagerState,
                     modifier = Modifier.fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
-                    // The signal page hosts an Android Fragment. Keep it mounted when switching tabs.
-                    beyondViewportPageCount = HomeTab.entries.lastIndex,
+                    // Keep the signal page mounted while moving to the adjacent tools page,
+                    // without eagerly composing settings and its diagnostics-heavy content.
+                    beyondViewportPageCount = 1,
                     overscrollEffect = null,
                 ) { page ->
                     when (HomeTab.entries[page]) {
@@ -285,14 +288,37 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
     // switches the displayed card. Otherwise the Android Telephony view stays
     // primary. Collection itself is never stopped when two SIMs are active.
     val simTagged by rootDiag.collectorSimTags.collectAsStateWithLifecycle(initialValue = false)
+    val selectedSim by SimSelection.target.collectAsStateWithLifecycle()
+    val simBindings by SimSelection.bindings.collectAsStateWithLifecycle()
+    val diagnosticSim = remember(selectedSim, simBindings, simTagged) {
+        SimSelection.diagnosticSim(simTagged)
+    }
     val diagLive = presentation.status == RootDiagStatus.Running
     val diagServing = presentation.liveServing ||
         (protocol == CellularProtocol.LTE && nrServing != null && presentation.liveNrServing)
+    val simMappingReady = simCount <= 1 || diagnosticSim in 1..2
     // A returning HomeScreen can have live DIAG data before the selected SIM fragment is restored.
     val diagCells = androidCells?.takeIf {
-        DeviceCapabilities.displayUsesDiag(fragment?.simCount ?: simCount, protocol?.name, diagServing, simTagged)
+        DeviceCapabilities.displayUsesDiag(
+            fragment?.simCount ?: simCount,
+            protocol?.name,
+            diagServing,
+            simTagged,
+            simMappingReady,
+        )
     }
     val useRoot = diagCells != null
+    var fallbackReady by remember { mutableStateOf(false) }
+    LaunchedEffect(visible, useRoot) {
+        fallbackReady = false
+        if (visible && !useRoot) {
+            // Let the signal shell and DIAG card claim the first frame. The Android
+            // fallback is still shown immediately on the following frame when needed.
+            withFrameNanos { }
+            fallbackReady = true
+        }
+    }
+    val showAndroidFallback = visible && !useRoot && fallbackReady
     LaunchedEffect(active, fragment, useRoot, protocol, simCount) {
         if (active && fragment != null) rootDiag.recordSignalMode(useRoot, protocol?.name, simCount)
     }
@@ -308,12 +334,8 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
         cellular?.setSimSwitchCallback { _, count, _ ->
             simCount = count
             subscriptionId = cellular.currentSubscriptionId.takeIf { it >= 0 }
-            /* The same button switches the DIAG view's card (signal page filter
-               and the band-lock target). DIAG subscription 1/2 is the physical
-               slot 0/1, not the index in the active-subscription list; a single
-               SIM follows the live serving cell. */
             val slot = cellular.currentSimSlotIndex
-            rootDiag.selectSim(if (count > 1 && slot in 0..1) slot + 1 else 0)
+            rootDiag.selectSim(if (slot in 0..1) slot + 1 else 0, subscriptionId, count, cellular.simTopology)
         }
         simCount = cellular?.simCount ?: 0
         subscriptionId = cellular?.currentSubscriptionId?.takeIf { it >= 0 }
@@ -327,13 +349,13 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
         Box(Modifier.fillMaxSize()) {
             // Keep the Android cellular fragment alive to serve the map and instant fallback.
             Box(Modifier.matchParentSize().then(
-                if (useRoot) Modifier.semantics { hideFromAccessibility() } else Modifier
+                if (!showAndroidFallback) Modifier.semantics { hideFromAccessibility() } else Modifier
             )) {
                 AndroidViewBinding(ContainerCellularFragmentBinding::inflate, Modifier.fillMaxSize()) {
-                    root.visibility = if (useRoot) View.GONE else View.VISIBLE
+                    root.visibility = if (showAndroidFallback) View.VISIBLE else View.GONE
                     val cellular = cellularFragmentContainerView.getFragment<MainCellularFragment>()
                     cellular.topBarScroll.connection = scrollBehavior.nestedScrollConnection
-                    cellular.setDetailsVisible(visible && !useRoot)
+                    cellular.setDetailsVisible(showAndroidFallback)
                     fragment = cellular
                 }
             }
