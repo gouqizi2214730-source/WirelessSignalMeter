@@ -80,6 +80,7 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var seconds by rememberSaveable { mutableStateOf("10") }
     var streams by rememberSaveable { mutableStateOf("4") }
     var size by rememberSaveable { mutableStateOf("10") }
+    var uploadByTime by rememberSaveable { mutableStateOf(true) }
     var repeats by rememberSaveable { mutableStateOf("1") }
     var interval by rememberSaveable { mutableStateOf("5") }
     var showSaved by rememberSaveable { mutableStateOf(false) }
@@ -187,10 +188,11 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
         val count = repeats.toIntOrNull()?.takeIf { it in 1..20 }
         val wait = interval.toIntOrNull()?.takeIf { it in 1..120 }
         val connections = streams.toIntOrNull()?.takeIf { it in 1..8 }
-        val duration = seconds.toIntOrNull()?.takeIf { it in 3..60 }
+        val duration = seconds.toIntOrNull()?.takeIf { it in MIN_SPEED_SECONDS..MAX_SPEED_SECONDS }
         val uploadSize = size.toIntOrNull()?.takeIf { it in 1..500 }
+        val timed = !isUpload || uploadByTime
         if (count == null || wait == null || connections == null || (isUpload && uploadSize == null) ||
-            (!isUpload && duration == null)) {
+            (timed && duration == null)) {
             message = "请检查测速参数的取值范围"
             advanced = true
             return
@@ -223,8 +225,10 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                             sample = it
                             values = (values + it.bitsPerSecond).takeLast(120)
                         }
-                        if (isUpload) client.upload(requireNotNull(uploadSize) * 1_000_000L, connections, report)
-                        else client.download(requireNotNull(duration), connections, report)
+                        if (!isUpload) client.download(requireNotNull(duration), connections, report)
+                        else if (timed) client.uploadFor(requireNotNull(duration), requireNotNull(uploadSize) * 1_000_000L,
+                            connections, report)
+                        else client.upload(requireNotNull(uploadSize) * 1_000_000L, connections, report)
                     }
                     result = reading
                     records = withContext(Dispatchers.IO) {
@@ -416,12 +420,21 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     SpeedPanel("测速参数", icon = R.drawable.ic_settings, action = {
                         TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起" else "调整") }
                     }) {
-                        Text(if (isUpload) "$size MB · $streams 路并发" else "$seconds 秒 · $streams 路并发",
-                            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        Text(when {
+                            !isUpload -> "$seconds 秒 · $streams 路并发"
+                            uploadByTime -> "$seconds 秒 · 每个文件 $size MB · $streams 路并发"
+                            else -> "$size MB · $streams 路并发"
+                        }, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                         if (advanced) {
+                            if (isUpload) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(uploadByTime, { uploadByTime = true }, { Text("按时长") }, enabled = !busy)
+                                FilterChip(!uploadByTime, { uploadByTime = false }, { Text("按大小") }, enabled = !busy)
+                            }
+                            val secondsLabel = "秒数 · $MIN_SPEED_SECONDS–$MAX_SPEED_SECONDS"
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (isUpload) NumericSpeedField(size, { size = it }, "大小 MB · 1–500", !busy, Modifier.weight(1f))
-                                else NumericSpeedField(seconds, { seconds = it }, "秒数 · 3–60", !busy, Modifier.weight(1f))
+                                if (!isUpload || uploadByTime) NumericSpeedField(seconds, { seconds = it }, secondsLabel, !busy, Modifier.weight(1f))
+                                if (isUpload) NumericSpeedField(size, { size = it },
+                                    if (uploadByTime) "每个文件 MB · 1–500" else "大小 MB · 1–500", !busy, Modifier.weight(1f))
                                 NumericSpeedField(streams, { streams = it }, "并发 · 1–8", !busy, Modifier.weight(1f))
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
