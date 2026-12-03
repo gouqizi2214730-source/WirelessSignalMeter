@@ -14,7 +14,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 class SpeedServerExportTest {
     private val ftp = SpeedServer(SpeedProtocol.FTP, "ftp://[2020::25]:21", "/pub/1G.bin", "/up/", "u", "secret",
-        passive = false, name = "实验网", uploadMode = true, timeoutSeconds = 90)
+        passive = false, name = "实验网", uploadMode = true, timeoutSeconds = 90, ipFamily = IpFamily.IPV6)
     private val http = SpeedServer(SpeedProtocol.HTTP, "https://example.com/10M.bin")
 
     @Test
@@ -42,6 +42,22 @@ class SpeedServerExportTest {
     fun importKeepsFileOrderNewestFirst() {
         val merged = mergeImportedServers(emptyList(), listOf(ftp, http))
         assertEquals(listOf(ftp, http), merged)
+    }
+
+    @Test
+    fun olderExportsWithoutAddressFamilyStillImport() {
+        val json = JSONObject(exportSpeedServers(listOf(ftp), false))
+        json.getJSONArray("servers").getJSONObject(0).remove("ip_family")
+        assertEquals(IpFamily.AUTO, importSpeedServers(json.toString()).single().ipFamily)
+    }
+
+    @Test
+    fun importReaderStopsBeforeLoadingAnOversizedFile() {
+        val input = java.io.ByteArrayInputStream(ByteArray(MAX_SPEED_IMPORT_BYTES + 20))
+        assertThrows(SpeedImportException::class.java) { readSpeedServerImport(input) }
+        assertEquals(19, input.available())
+        val text = exportSpeedServers(listOf(ftp), false)
+        assertEquals(text, readSpeedServerImport(text.byteInputStream()))
     }
 
     @Test

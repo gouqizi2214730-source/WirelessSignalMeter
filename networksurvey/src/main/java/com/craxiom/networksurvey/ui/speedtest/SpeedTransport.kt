@@ -523,6 +523,7 @@ internal class SpeedTransport(private val server: SpeedServer) : Closeable {
         var previousTime = started
         var previousBytes = 0L
         var peak = 0L
+        var finishedAt: Long
         try {
             while (true) {
                 delay(300)
@@ -542,16 +543,20 @@ internal class SpeedTransport(private val server: SpeedServer) : Closeable {
                 }
             }
         } finally {
+            finishedAt = System.nanoTime()
             running.set(false)
             // A timed upload finishes and deletes the file in flight before the sockets close.
-            if (drain) withContext(NonCancellable) { withTimeoutOrNull(timeout * 1_000L) { tasks.joinAll() } }
+            // Explicit cancellation closes immediately rather than waiting for the cleanup timeout.
+            if (drain && currentCoroutineContext().isActive) withContext(NonCancellable) {
+                withTimeoutOrNull(timeout * 1_000L) { tasks.joinAll() }
+            }
             withContext(Dispatchers.IO + NonCancellable) { close() }
         }
         tasks.awaitAll()
         val count = bytes.get()
         error.get()?.let { throw it }
         if (count == 0L) throw IOException("未收到有效的测速数据")
-        val end = if (seconds != null && (System.nanoTime() - firstByte.get()) / 1e9 >= seconds) {
+        val end = if (seconds != null && (finishedAt - firstByte.get()) / 1e9 >= seconds) {
             firstByte.get() + seconds * 1_000_000_000L
         } else lastByte.get()
         val duration = (end - firstByte.get()) / 1e9

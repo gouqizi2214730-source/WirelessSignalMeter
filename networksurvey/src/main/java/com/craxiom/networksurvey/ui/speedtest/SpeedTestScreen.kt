@@ -516,9 +516,7 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             message = try {
                 val (imported, merged) = withContext(Dispatchers.IO) {
                     val text = context.contentResolver.openInputStream(uri)?.use { input ->
-                        val bytes = input.readBytes()
-                        if (bytes.size > 1_000_000) throw SpeedImportException("文件过大")
-                        bytes.toString(Charsets.UTF_8)
+                        readSpeedServerImport(input)
                     } ?: throw SpeedImportException("无法读取文件")
                     val servers = importSpeedServers(text)
                     servers to profiles.importAll(servers)
