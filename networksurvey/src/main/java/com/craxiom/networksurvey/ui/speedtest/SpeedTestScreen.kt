@@ -1,6 +1,8 @@
 package com.craxiom.networksurvey.ui.speedtest
 
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -83,6 +85,7 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var repeats by rememberSaveable { mutableStateOf("1") }
     var interval by rememberSaveable { mutableStateOf("5") }
     var showSaved by rememberSaveable { mutableStateOf(false) }
+    var exportPasswords by rememberSaveable { mutableStateOf(false) }
     var showNodes by rememberSaveable { mutableStateOf(false) }
     var nodes by remember { mutableStateOf(emptyList<SpeedNode>()) }
     var browser by remember { mutableStateOf<ServerBrowser?>(null) }
@@ -470,8 +473,58 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             }
         }
     }
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = exportSpeedServers(saved, exportPasswords)
+        scope.launch {
+            message = try {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                        ?: error("无法写入文件")
+                }
+                "已导出 ${saved.size} 个服务器" + if (exportPasswords) "（含密码，请妥善保管文件）" else "（不含密码）"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                "导出失败"
+            }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            message = try {
+                val (imported, merged) = withContext(Dispatchers.IO) {
+                    val text = context.contentResolver.openInputStream(uri)?.use { input ->
+                        val bytes = input.readBytes()
+                        if (bytes.size > 1_000_000) throw SpeedImportException("文件过大")
+                        bytes.toString(Charsets.UTF_8)
+                    } ?: throw SpeedImportException("无法读取文件")
+                    val servers = importSpeedServers(text)
+                    servers to profiles.importAll(servers)
+                }
+                saved = merged
+                "已导入 ${imported.size} 个服务器"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: SpeedImportException) {
+                failure.message
+            } catch (_: Exception) {
+                "导入失败"
+            }
+        }
+    }
     AppBottomSheet(show = showSaved, title = "已保存的服务器", onDismissRequest = { showSaved = false }) {
         Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
+                    enabled = !busy && loaded) { Text("导入") }
+                OutlinedButton(onClick = { exportLauncher.launch("wsm-speed-servers.json") },
+                    enabled = !busy && loaded && saved.isNotEmpty()) { Text("导出") }
+                Spacer(Modifier.weight(1f))
+                Text("含密码", style = MaterialTheme.typography.bodySmall)
+                Switch(exportPasswords, { exportPasswords = it })
+            }
             if (saved.isEmpty()) Text("暂无保存的服务器", Modifier.padding(vertical = 16.dp))
             LazyColumn(Modifier.heightIn(max = 420.dp)) {
                 items(saved) { profile ->
@@ -657,6 +710,9 @@ private class SpeedProfiles(context: Context) {
 
     @Synchronized
     fun add(server: SpeedServer): List<SpeedServer> = persist(mergeSavedServer(saved(), server))
+
+    @Synchronized
+    fun importAll(servers: List<SpeedServer>): List<SpeedServer> = persist(mergeImportedServers(saved(), servers).take(50))
 
     @Synchronized
     fun remove(server: SpeedServer): List<SpeedServer> = persist(saved().filterNot { it == server })
