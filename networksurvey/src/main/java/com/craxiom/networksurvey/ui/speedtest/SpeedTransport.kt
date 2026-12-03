@@ -204,7 +204,9 @@ internal class SpeedTransport(private val server: SpeedServer) : Closeable {
         .connectTimeout(timeout.toLong(), TimeUnit.SECONDS)
         .readTimeout(timeout.toLong(), TimeUnit.SECONDS)
         .writeTimeout(timeout.toLong(), TimeUnit.SECONDS)
-        .dns { host -> pickAddresses(host, Dns.SYSTEM.lookup(host), server.ipFamily) }
+        .dns(object : Dns {
+            override fun lookup(hostname: String) = pickAddresses(hostname, Dns.SYSTEM.lookup(hostname), server.ipFamily)
+        })
         .build()
 
     override fun close() {
