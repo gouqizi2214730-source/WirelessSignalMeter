@@ -3,6 +3,7 @@ package com.craxiom.networksurvey.ui.rootdiag
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import android.telephony.SubscriptionManager
+import android.telephony.SubscriptionInfo
 import kotlinx.coroutines.flow.asStateFlow
 
 internal data class SimTarget(
@@ -10,6 +11,8 @@ internal data class SimTarget(
     val subscriptionId: Int? = null,
     val count: Int = 0,
     val topology: String = "",
+    val epoch: Long = 0,
+    val defaultDataSubscriptionId: Int? = null,
 ) {
     fun isActive(context: Context): Boolean = subscriptionId != null && slot in 1..2 && runCatching {
         val active = context.getSystemService(SubscriptionManager::class.java)?.activeSubscriptionInfoList.orEmpty()
@@ -52,6 +55,7 @@ internal object SimSelection {
     val bindings = modem.asStateFlow()
     private var initialized = false
 
+    @Synchronized
     fun init(context: Context) {
         if (initialized) return
         initialized = true
@@ -66,16 +70,51 @@ internal object SimSelection {
         return state.value.slot
     }
 
+    @Synchronized
     fun set(context: Context, slot: Int, subscriptionId: Int?, count: Int, topology: String) {
-        val next = SimTarget(slot.takeIf { it in 1..2 } ?: 0, subscriptionId?.takeIf { it >= 0 }, count, topology)
+        val previous = state.value
+        val changed = previous.count != count || previous.topology != topology
+        val next = SimTarget(slot.takeIf { it in 1..2 } ?: 0, subscriptionId?.takeIf { it >= 0 },
+            count, topology, previous.epoch + if (changed) 1 else 0, previous.defaultDataSubscriptionId)
         if (state.value == next) return
-        if (state.value.count != count || state.value.topology != topology) modem.value = null
+        if (changed) modem.value = null
         state.value = next
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (next.slot in 1..2) context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putInt(KEY, next.slot).apply()
     }
 
+    /** Service-owned topology updates also reach signaling/map while Home is not composed. */
+    @JvmStatic
+    @Synchronized
+    fun refreshSubscriptions(context: Context, subscriptions: List<SubscriptionInfo>, defaultDataId: Int) {
+        init(context)
+        val active = subscriptions.sortedWith(compareBy({ it.simSlotIndex }, { it.subscriptionId }))
+        val topology = active.map { "${it.simSlotIndex}:${it.subscriptionId}" }.sorted().joinToString(",")
+        val previous = state.value
+        val selected = active.firstOrNull { it.simSlotIndex + 1 == previous.slot }
+            ?: active.firstOrNull { it.subscriptionId == previous.subscriptionId }
+            ?: active.firstOrNull()
+        set(context, selected?.simSlotIndex?.plus(1) ?: previous.slot,
+            selected?.subscriptionId, active.size, topology)
+        val dataId = defaultDataId.takeIf { it >= 0 }
+        if (previous.defaultDataSubscriptionId != dataId) {
+            modem.value = null
+            state.value = state.value.copy(
+                epoch = state.value.epoch + if (previous.epoch == state.value.epoch) 1 else 0,
+                defaultDataSubscriptionId = dataId,
+            )
+        }
+    }
+
+    @Synchronized
     fun updateBindings(value: ModemSimBindings?) { modem.value = value }
+
+    @Synchronized
+    fun updateBindings(value: ModemSimBindings?, epoch: Long): Boolean {
+        if (state.value.epoch != epoch) return false
+        modem.value = value
+        return true
+    }
 
     fun diagnosticSim(tagged: Boolean): Int {
         val selected = state.value

@@ -1,7 +1,6 @@
 package com.craxiom.networksurvey.ui.main
 
 import android.os.SystemClock
-import android.view.View
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -24,7 +23,6 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
@@ -50,11 +48,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidViewBinding
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import com.craxiom.networksurvey.R
-import com.craxiom.networksurvey.databinding.ContainerCellularFragmentBinding
 import com.craxiom.networksurvey.fragments.MainCellularFragment
 import com.craxiom.networksurvey.ui.cellular.model.ServingCellInfo
 import com.craxiom.networksurvey.ui.component.PagerSpringSpec
@@ -270,6 +266,7 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
             status = signal.status,
             liveServing = signal.hasLiveServingCell(protocol?.name, now),
             liveNrServing = signal.hasLiveServingCell("NR", now),
+            reason = signal.fallbackReason(protocol?.name, now),
         )
     }
     val presentationFlow = remember(rootDiag, protocol) {
@@ -279,6 +276,7 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
                 status = it.status,
                 liveServing = it.hasLiveServingCell(protocol?.name, now),
                 liveNrServing = it.hasLiveServingCell("NR", now),
+                reason = it.fallbackReason(protocol?.name, now),
             )
         }.distinctUntilChanged()
     }
@@ -293,7 +291,6 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
     val diagnosticSim = remember(selectedSim, simBindings, simTagged) {
         SimSelection.diagnosticSim(simTagged)
     }
-    val diagLive = presentation.status == RootDiagStatus.Running
     val diagServing = presentation.liveServing ||
         (protocol == CellularProtocol.LTE && nrServing != null && presentation.liveNrServing)
     val simMappingReady = simCount <= 1 || diagnosticSim in 1..2
@@ -319,8 +316,14 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
         }
     }
     val showAndroidFallback = visible && !useRoot && fallbackReady
-    LaunchedEffect(active, fragment, useRoot, protocol, simCount) {
-        if (active && fragment != null) rootDiag.recordSignalMode(useRoot, protocol?.name, simCount)
+    val sourceReason = when {
+        useRoot -> "diag_live"
+        androidCells == null -> "android_initializing"
+        !simMappingReady -> if (simTagged) "subscription_mapping_unavailable" else "subscription_tags_unavailable"
+        else -> presentation.reason
+    }
+    LaunchedEffect(active, fragment, useRoot, protocol, simCount, sourceReason, selectedSim) {
+        if (active && fragment != null) rootDiag.recordSignalMode(useRoot, protocol?.name, simCount, sourceReason)
     }
     LaunchedEffect(active, fragment, protocol, simCount, subscriptionId) {
         if (active && fragment != null) rootDiag.updateSimContext(simCount, subscriptionId)
@@ -335,7 +338,8 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
             simCount = count
             subscriptionId = cellular.currentSubscriptionId.takeIf { it >= 0 }
             val slot = cellular.currentSimSlotIndex
-            rootDiag.selectSim(if (slot in 0..1) slot + 1 else 0, subscriptionId, count, cellular.simTopology)
+            rootDiag.selectSim(if (slot in 0..1) slot + 1 else SimSelection.target.value.slot,
+                subscriptionId, count, cellular.simTopology)
         }
         simCount = cellular?.simCount ?: 0
         subscriptionId = cellular?.currentSubscriptionId?.takeIf { it >= 0 }
@@ -351,23 +355,14 @@ private fun SignalTab(rootDiag: RootDiagViewModel, bottomPadding: Dp, active: Bo
             Box(Modifier.matchParentSize().then(
                 if (!showAndroidFallback) Modifier.semantics { hideFromAccessibility() } else Modifier
             )) {
-                AndroidViewBinding(ContainerCellularFragmentBinding::inflate, Modifier.fillMaxSize()) {
-                    root.visibility = if (showAndroidFallback) View.VISIBLE else View.GONE
-                    val cellular = cellularFragmentContainerView.getFragment<MainCellularFragment>()
-                    cellular.topBarScroll.connection = scrollBehavior.nestedScrollConnection
-                    cellular.setDetailsVisible(showAndroidFallback)
-                    fragment = cellular
-                }
+                SignalCellularHost(
+                    detailsVisible = showAndroidFallback,
+                    scrollConnection = scrollBehavior.nestedScrollConnection,
+                    onFragmentChanged = { fragment = it },
+                )
             }
             if (diagCells != null) {
                 RootSignalContent(rootDiag, bottomPadding, diagCells, active, visible)
-            } else if (diagLive && simCount > 1) {
-                Text(
-                    stringResource(R.string.diag_dual_sim_unmapped),
-                    Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 16.dp, end = 16.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }
@@ -377,6 +372,7 @@ private data class SignalPresentation(
     val status: RootDiagStatus,
     val liveServing: Boolean,
     val liveNrServing: Boolean,
+    val reason: String,
 )
 
 @Composable

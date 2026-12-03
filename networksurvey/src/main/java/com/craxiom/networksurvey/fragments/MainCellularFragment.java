@@ -22,7 +22,6 @@ import androidx.lifecycle.MutableLiveData;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 
 import com.craxiom.networksurvey.R;
-import com.craxiom.networksurvey.SimChangeReceiver;
 import com.craxiom.networksurvey.databinding.FragmentCellularSimpleBinding;
 import com.craxiom.networksurvey.fragments.model.CellularViewModel;
 import com.craxiom.networksurvey.services.NetworkSurveyService;
@@ -89,7 +88,7 @@ public class MainCellularFragment extends AServiceDataFragment
 
     public void setSimSwitchCallback(OnSimSwitchCallback callback) {
         this.simSwitchCallback = callback;
-        if (callback != null && getSimCount() > 0) {
+        if (callback != null) {
             callback.onSimSwitched(currentSimIndex, getSimCount(), getCurrentSimLabel());
         }
     }
@@ -190,7 +189,7 @@ public class MainCellularFragment extends AServiceDataFragment
                 }
             }
             LocalBroadcastManager.getInstance(context).registerReceiver(simBroadcastReceiver,
-                    new IntentFilter(SimChangeReceiver.SIM_CHANGED_INTENT));
+                    new IntentFilter(CellularController.SUBSCRIPTIONS_UPDATED));
         }
     }
 

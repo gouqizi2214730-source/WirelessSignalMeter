@@ -19,6 +19,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import android.telephony.SubscriptionInfo
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -56,6 +59,80 @@ class SharedSimSelectionTest {
         assertEquals(-1, SimSelection.diagnosticSim(true))
     }
 
+    private fun subscription(slot: Int, id: Int): SubscriptionInfo =
+        mock(SubscriptionInfo::class.java).also {
+            `when`(it.simSlotIndex).thenReturn(slot)
+            `when`(it.subscriptionId).thenReturn(id)
+        }
+
+    @Test
+    fun topologyRefreshHandlesReorderingSim2OnlyAndReplacement() {
+        val sim1 = subscription(0, 11)
+        val sim2 = subscription(1, 22)
+        SimSelection.refreshSubscriptions(app, listOf(sim2, sim1), 11)
+        SimSelection.set(app, 2, 22, 2, topology)
+        SimSelection.updateBindings(ModemSimBindings(2, 1))
+        val epoch = SimSelection.target.value.epoch
+        SimSelection.refreshSubscriptions(app, listOf(sim1, sim2), 11)
+        assertEquals(epoch, SimSelection.target.value.epoch)
+        assertEquals(22, SimSelection.target.value.subscriptionId)
+        assertEquals(1, SimSelection.diagnosticSim(true))
+        SimSelection.refreshSubscriptions(app, listOf(sim2), 22)
+        assertEquals(2, SimSelection.target.value.slot)
+        assertEquals(22, SimSelection.target.value.subscriptionId)
+        assertNull(SimSelection.bindings.value)
+        SimSelection.refreshSubscriptions(app, listOf(subscription(1, 23)), 23)
+        assertEquals(23, SimSelection.target.value.subscriptionId)
+        assertTrue(SimSelection.target.value.epoch > epoch)
+        assertFalse(SimSelection.updateBindings(ModemSimBindings(1, 2), epoch))
+    }
+
+    @Test
+    fun defaultDataChangeInvalidatesMappingWithoutChangingTheViewedCard() {
+        val active = listOf(subscription(0, 11), subscription(1, 22))
+        SimSelection.refreshSubscriptions(app, active, 11)
+        SimSelection.set(app, 2, 22, 2, topology)
+        SimSelection.updateBindings(ModemSimBindings(1, 2))
+        val epoch = SimSelection.target.value.epoch
+        SimSelection.refreshSubscriptions(app, active, 22)
+        assertEquals(2, SimSelection.target.value.slot)
+        assertEquals(22, SimSelection.target.value.subscriptionId)
+        assertTrue(SimSelection.target.value.epoch > epoch)
+        assertNull(SimSelection.bindings.value)
+        SimSelection.refreshSubscriptions(app, emptyList(), -1)
+        assertEquals(0, SimSelection.target.value.count)
+        assertEquals(2, SimSelection.target.value.slot)
+        assertNull(SimSelection.target.value.subscriptionId)
+    }
+
+    @Test
+    fun previousTopologyMessagesCannotBeReassignedToAReplacementSim() {
+        val previous = SimSelection.target.value
+        val message = record("sim" to 2, "subscription_epoch" to previous.epoch)
+        assertTrue(message.matchesSelectedSim(previous, 2))
+        SimSelection.set(app, 1, 12, 2, "0:12,1:22")
+        assertFalse(message.matchesSelectedSim(SimSelection.target.value, 2))
+    }
+
+    @Test
+    fun secondaryFallsBackIndependentlyAndReturnsWhenItsOwnServingArrives() {
+        fun serving(sim: Int, age: Long = 0) = DiagRecord(sim.toLong(), 10_000,
+            JSONObject().put("type", "serving").put("sim", sim).put("rat", "LTE")
+                .put("pci", 100).put("arfcn", 1750).put("seen_age_ms", age))
+        val source = DiagSimReception(packets = 10, lastPacketAt = 10_000)
+        val primaryOnly = RootSignalState(status = RootDiagStatus.Running, selectedSim = 2, simTagged = true,
+            hasModemPackets = true, records = listOf(serving(1)), simReception = mapOf(1 to source))
+        assertFalse(primaryOnly.hasLiveServingCell("LTE", 11_000))
+        assertEquals("selected_subscription_no_data", primaryOnly.fallbackReason("LTE", 11_000))
+        val secondary = primaryOnly.copy(records = listOf(serving(1), serving(2)),
+            simReception = mapOf(1 to source, 2 to source))
+        assertTrue(secondary.hasLiveServingCell("LTE", 11_000))
+        assertEquals("diag_live", secondary.fallbackReason("LTE", 11_000))
+        assertFalse(secondary.hasLiveServingCell("LTE", 26_000))
+        assertEquals("selected_serving_stale", secondary.fallbackReason("LTE", 26_000))
+        assertFalse(secondary.copy(cachedMeasureIds = setOf(2L)).hasLiveServingCell("LTE", 11_000))
+    }
+
     private fun record(vararg fields: Pair<String, Any>) =
         DiagRecord(1, 1, JSONObject().also { data -> fields.forEach { data.put(it.first, it.second) } })
 
@@ -83,6 +160,38 @@ class SharedSimSelectionTest {
             .matchesSelectedSim(selected, 2))
         assertFalse(record("dci_extended" to true, "subscription_id" to 2, "sim" to 2)
             .matchesSelectedSim(selected, -1))
+    }
+
+    @Test
+    fun untaggedModemRecordsStayUnknownWhileApRecordsRemainGlobal() {
+        val unknown = record("sim" to 0, "dci_source" to "untagged", "type" to "nas")
+        val selected = SimSelection.target.value
+        assertFalse(unknown.matchesSelectedSim(selected, 1))
+        assertFalse(unknown.matchesSelectedSim(selected, 2))
+        assertFalse(unknown.matchesSelectedSim(selected, -1))
+        assertTrue(unknown.matchesSelectedSim(selected.copy(count = 1), 0))
+        assertFalse(unknown.matchesSelectedSim(selected.copy(count = 1), 1))
+        assertTrue(record("type" to "sip", "src" to "logcat").matchesSelectedSim(selected, 2))
+        val tagged = record("sim" to 2, "dci_source" to "tagged",
+            "dci_extended" to true, "subscription_id" to 2)
+        assertTrue(tagged.matchesSelectedSim(selected, 2))
+        assertFalse(tagged.matchesSelectedSim(selected, 1))
+        assertFalse(unknown.data.sameDiagSim(tagged.data))
+    }
+
+    @Test
+    fun diagnosticExportsRetainPacketSourceWithoutPrivatePayload() {
+        val data = JSONObject("""{"type":"nas","sim":2,"dci_source":"tagged","dci_extended":true,"subscription_id":2,"pdu_hex":"deadbeef"}""")
+        val exported = redactDiagnostic(data)
+        assertEquals(2, exported.diagSim())
+        assertEquals("tagged", exported.optString("dci_source"))
+        assertTrue(exported.optBoolean("dci_extended"))
+        assertEquals(2, exported.optInt("subscription_id"))
+        assertFalse(exported.has("pdu_hex"))
+        val unknown = redactDiagnostic(JSONObject("""{"sim":0,"dci_source":"untagged"}"""))
+        assertEquals(0, unknown.diagSim())
+        assertEquals("untagged", unknown.optString("dci_source"))
+        assertFalse(unknown.has("subscription_id"))
     }
 
     @Test
