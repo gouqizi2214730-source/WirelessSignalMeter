@@ -87,4 +87,10 @@ class SpeedServerTest {
         val saved = mergeSavedServer(listOf(first), first.copy(timeoutSeconds = 90))
         assertEquals(listOf(90), saved.map { it.timeoutSeconds })
     }
+
+    @Test
+    fun runDeadlineCoversALongTimedTest() { // #85
+        assertTrue(runDeadlineSeconds(120, MAX_SPEED_SECONDS) >= 120 + MAX_SPEED_SECONDS + 60)
+        assertEquals(runDeadlineSeconds(60), runDeadlineSeconds(60, 0))
+    }
 }
