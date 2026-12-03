@@ -5,6 +5,7 @@ import kotlinx.coroutines.*
 import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Credentials
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,7 +22,11 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.URI
+import java.net.UnknownHostException
 import java.time.Duration
 import java.util.Random
 import java.util.UUID
@@ -33,6 +38,29 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToLong
 
 internal enum class SpeedProtocol(val label: String) { HTTP("HTTP(S)"), WebDAV("WebDAV"), FTP("FTP") }
+
+/** Which address family a domain is dialled over (#82); an IP literal always uses its own family. */
+internal enum class IpFamily(val label: String) { AUTO("自动"), IPV4("IPv4"), IPV6("IPv6") }
+
+/**
+ * Keeps the addresses of [family], in resolver order. Throws when the domain has none, so a
+ * test forced to IPv6 never silently runs over IPv4.
+ */
+internal fun pickAddresses(host: String, addresses: List<InetAddress>, family: IpFamily): List<InetAddress> {
+    val kept = when (family) {
+        IpFamily.AUTO -> addresses
+        IpFamily.IPV4 -> addresses.filterIsInstance<Inet4Address>()
+        IpFamily.IPV6 -> addresses.filterIsInstance<Inet6Address>()
+    }
+    if (kept.isEmpty()) throw UnknownHostException(
+        if (family == IpFamily.AUTO) "无法解析 $host" else "$host 没有 ${family.label} 地址")
+    return kept
+}
+
+private val IP_LITERAL = Regex("^[0-9.]+$|:")
+
+/** True for `1.2.3.4` or an IPv6 literal (bracketed or bare); the family switch is ignored for these. */
+internal fun isIpLiteral(host: String) = IP_LITERAL.containsMatchIn(host.removePrefix("[").removeSuffix("]"))
 
 internal data class SpeedServer(
     val protocol: SpeedProtocol,
@@ -51,6 +79,8 @@ internal data class SpeedServer(
      * fall back through [timeout]. Slow FTP servers can take ~40 s to answer (#75).
      */
     val timeoutSeconds: Int = DEFAULT_SPEED_TIMEOUT_SECONDS,
+    /** Address family for a domain name (#82). */
+    val ipFamily: IpFamily = IpFamily.AUTO,
 ) {
     /** The timeout actually used, in seconds: blank means the default, others clamp to 10–120. */
     fun timeout(): Int = if (timeoutSeconds <= 0) DEFAULT_SPEED_TIMEOUT_SECONDS
@@ -174,6 +204,7 @@ internal class SpeedTransport(private val server: SpeedServer) : Closeable {
         .connectTimeout(timeout.toLong(), TimeUnit.SECONDS)
         .readTimeout(timeout.toLong(), TimeUnit.SECONDS)
         .writeTimeout(timeout.toLong(), TimeUnit.SECONDS)
+        .dns { host -> pickAddresses(host, Dns.SYSTEM.lookup(host), server.ipFamily) }
         .build()
 
     override fun close() {
@@ -263,7 +294,10 @@ internal class SpeedTransport(private val server: SpeedServer) : Closeable {
             ftp.setDataTimeout(Duration.ofSeconds(timeout.toLong()))
             ftp.controlEncoding = "UTF-8"
             ftp.setAutodetectUTF8(true)
-            ftp.connect(uri.dialHost(), if (uri.port >= 0) uri.port else 21)
+            val host = uri.dialHost()
+            val address = if (isIpLiteral(host)) InetAddress.getByName(host)
+                else pickAddresses(host, InetAddress.getAllByName(host).toList(), server.ipFamily).first()
+            ftp.connect(address, if (uri.port >= 0) uri.port else 21)
             checkOpen()
             ftp.soTimeout = timeout * 1_000
             if (!FTPReply.isPositiveCompletion(ftp.replyCode) ||

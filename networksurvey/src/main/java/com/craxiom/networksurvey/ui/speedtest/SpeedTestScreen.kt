@@ -359,6 +359,13 @@ fun SpeedTestScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                         SpeedField(server.address, { edit(server.copy(address = it)) },
                             if (protocol == SpeedProtocol.HTTP) "测速文件链接" else "服务器地址",
                             !busy, if (protocol == SpeedProtocol.FTP) "ftp://服务器:21 或 [IPv6]:21" else "https://服务器/路径")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("域名解析", style = MaterialTheme.typography.bodyMedium)
+                            IpFamily.entries.forEach { family ->
+                                FilterChip(server.ipFamily == family, { edit(server.copy(ipFamily = family)) },
+                                    { Text(family.label) }, enabled = !busy)
+                            }
+                        }
                         if (protocol != SpeedProtocol.HTTP) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilterChip(!isUpload, { upload = false }, { Text("下载") }, enabled = !busy)
@@ -680,13 +687,14 @@ private class SpeedProfiles(context: Context) {
         .put("download", server.downloadPath).put("upload", server.uploadPath)
         .put("user", server.user).put("password", server.password).put("passive", server.passive)
         .put("name", server.name).put("upload_mode", server.uploadMode)
-        .put("timeout", server.timeoutSeconds).toString())
+        .put("timeout", server.timeoutSeconds).put("ip_family", server.ipFamily.name).toString())
 
     private fun decode(value: String?): SpeedServer? = runCatching {
         val json = JSONObject(crypto.decrypt(value) ?: return null)
         SpeedServer(parseProtocol(json.getString("protocol")), json.optString("address"), json.optString("download"),
             json.optString("upload"), json.optString("user"), json.optString("password"), json.optBoolean("passive", true),
             json.optString("name"), json.optBoolean("upload_mode", false),
-            json.optInt("timeout", DEFAULT_SPEED_TIMEOUT_SECONDS))
+            json.optInt("timeout", DEFAULT_SPEED_TIMEOUT_SECONDS),
+            IpFamily.entries.firstOrNull { it.name == json.optString("ip_family") } ?: IpFamily.AUTO)
     }.getOrNull()
 }
