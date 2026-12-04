@@ -22,9 +22,16 @@
 #include <dlfcn.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stddef.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/types.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <arpa/inet.h>
+#include "sip_sniff.h"
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -102,27 +109,31 @@ static int msbbits(const uint8_t *buf, int len, int start, int n) {
 /* configuration                                                       */
 /* ------------------------------------------------------------------ */
 struct code_info { uint16_t code; const char *name; };
-/* First 15 codes match the DiagCap mask verified on SM-S9370. */
-#define N_LIVE_BASE 15
+/* Start with the six DiagProbe codes plus the periodic NR SINR health code.
+ * Some vendor routers accept a larger mask with 1001 but silently fail to
+ * route it, so the rest stays deferred until the first packet arrives. */
+#define N_LIVE_BASE 7
 static const struct code_info k_default_codes[] = {
     { 0xB0C0, "LTE RRC OTA" },
-    { 0xB0C1, "LTE RRC MIB" },
-    { 0xB0C2, "LTE RRC Serving Cell Info" },
     { 0xB0EC, "LTE NAS EMM Plain OTA Incoming" },
     { 0xB0ED, "LTE NAS EMM Plain OTA Outgoing" },
-    { 0xB17F, "LTE ML1 Serving Cell Meas and Eval" },
     { 0xB193, "LTE ML1 Serving Cell Meas Response" },
+    { 0xB821, "NR RRC OTA" },
+    { 0xB822, "NR RRC MIB Info" },
+    { 0xB8D8, "NR LL1 LOG Serving SNR" },
+    /* Extended live logs. */
+    { 0xB0C1, "LTE RRC MIB" },
+    { 0xB0C2, "LTE RRC Serving Cell Info" },
+    { 0xB17F, "LTE ML1 Serving Cell Meas and Eval" },
     { 0xB195, "LTE ML1 Connected Neighbor Meas" },
     { 0xB80A, "NR NAS 5GMM Plain OTA Incoming" },
     { 0xB80B, "NR NAS 5GMM Plain OTA Outgoing" },
-    { 0xB821, "NR RRC OTA" },
-    { 0xB822, "NR RRC MIB Info" },
     { 0xB823, "NR RRC Serving Cell Info" },
     { 0xB825, "NR RRC Configuration Info" },
     { 0xB97F, "NR ML1 Meas Database Update" },
-    /* Extended live logs. */
     { 0xB0E2, "LTE NAS ESM Plain OTA Incoming" },
     { 0xB0E3, "LTE NAS ESM Plain OTA Outgoing" },
+    { 0xB168, "LTE RACH MSG2 (RAR timing advance)" },
     { 0xB179, "LTE ML1 Intra-frequency Neighbor Meas" },
     { 0xB180, "LTE ML1 Neighbor Measurements" },
     { 0xB192, "LTE ML1 Neighbor Cell Meas" },
@@ -134,6 +145,9 @@ static const struct code_info k_default_codes[] = {
     { 0xB16E, "LTE ML1 PUSCH Power Control" },
     { 0xB16F, "LTE ML1 PUCCH Power Control" },
     { 0xB173, "LTE ML1 PDSCH Stat Indication" },
+    /* 1.10: independent LTE rank / TX-RX antennas and per-slot carrier aggregation */
+    { 0xB126, "LTE ML1 PDSCH Demapper Config" },
+    { 0xB184, "LTE ML1 CA Metrics" },
     { 0xB087, "LTE RLC DL Statistics" },
     { 0xB097, "LTE RLC UL Statistics" },
     { 0xB0A4, "LTE PDCP DL Statistics" },
@@ -144,7 +158,6 @@ static const struct code_info k_default_codes[] = {
     { 0xB801, "NR NAS 5GSM Plain OTA Outgoing" },
     /* 1.3: NR SINR / PDSCH log codes */
     { 0xB975, "NR ML1 Serving Cell Beam Mgmt" },
-    { 0xB8D8, "NR LL1 LOG Serving SNR" },
     { 0xB8DD, "NR LL1 FW Serving FTL" },
     { 0xB96A, "NR ML1 Searcher FW Cell Meas Confirm" },
     { 0xB888, "NR MAC PDSCH Stats" },
@@ -203,9 +216,21 @@ static void on_sig(int signo) {
 }
 
 #include "diag_queue.c"
+#include "diag_log.h"
+#include "diag_recovery.h"
+#include "diag_event.h"
+#include "diag_dci_health.h"
 #include "ims_logcat.c"
+#include "nr_csf_window.h"
+#include "lte_nas_parameters.h"
 
+/* High-priority signalling is drained before anything else. Per-TB, power and
+   CQI samples use the low queue and are not replayed. Cumulative PDSCH and
+   layer counters keep only the newest unread frame, so their rate survives a
+   burst without taking sample-queue slots or delaying RRC/NAS. */
 static struct diag_queue g_dq;
+static struct diag_queue g_dq_lo;
+static struct diag_latest_set g_latest;
 static pthread_mutex_t g_dq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_dq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_dq_th;
@@ -217,10 +242,18 @@ static int g_lc_started, g_lc_fmt, g_lc_alive;
 static unsigned long g_lc_read, g_lc_lines, g_lc_sip, g_lc_rcs;
 static int64_t g_lc_start;
 static int g_diag_ims_pkts;
-static void handle_record(const uint8_t *rec, int len);
+static void handle_record(const uint8_t *rec, int len, int sim);
+static unsigned long g_output_slow_writes;
+static int64_t g_output_write_ms, g_output_write_max_ms;
 
 static void emit_locked(const char *json) {
-    if (!g_stop && fprintf(stdout, "%s\n", json) < 0) g_stop = 1;
+    if (g_stop) return;
+    int64_t started = mono_ms();
+    if (fprintf(stdout, "%s\n", json) < 0) g_stop = 1;
+    int64_t duration = mono_ms() - started;
+    g_output_write_ms += duration;
+    if (duration > g_output_write_max_ms) g_output_write_max_ms = duration;
+    if (duration > 16) g_output_slow_writes++;
 }
 
 struct code_stat { uint16_t code; unsigned long count; unsigned long bytes; uint32_t warned_vers[8]; int nwarned; };
@@ -228,6 +261,17 @@ static struct code_stat g_stats[MAX_CODES];
 static int g_nstats;
 static unsigned long g_total_pkts;
 static atomic_ulong g_dci_callbacks, g_dci_bad_frames;
+/* The DCI extended header names the primary/secondary modem subscription,
+   not an Android card slot. Android resolves the slots through UIM. */
+static int g_sim_tags;             /* the extended header was granted */
+static atomic_ulong g_sim_tagged_logs;
+static atomic_ulong g_sim_untagged_logs, g_sim_unsupported_logs;
+static int g_cur_sim = DIAG_SIM_UNKNOWN;
+static unsigned long g_sim_pkts[DIAG_SIM_STATES];
+static atomic_int g_events_enabled = ATOMIC_VAR_INIT(0);
+static int g_events_partial, g_events_accepted, g_event_subscribe_rc = -1;
+static atomic_ulong g_event_callbacks, g_event_packets, g_event_bad_frames;
+static atomic_ulong g_event_extended, g_event_unknown_subscription;
 static int64_t g_last_pkt_mono;
 
 struct neighbor_stat {
@@ -282,22 +326,52 @@ struct serving {
     int64_t t_seen;
     char src[16];
     int64_t t_sinr; char sinr_src[16]; int sinr_prio;
+    /* Same B193 v66 sample as sinr when sinr_agg is max_rx. */
+    int sinr_rx_mask;
+    double sinr_rx[4];
+    char sinr_agg[12];
 };
-static struct serving g_lte = {
+/* Decode state is selected under g_mu; switching subscriptions never reuses
+   another SIM's serving identity or cumulative-counter baseline. */
+static struct serving g_lte_by_sim[DIAG_SIM_STATES] = {{
     .rat = "LTE", .pci = NA_I, .arfcn = -1, .rsrp = NA_F, .rsrq = NA_F, .rssi = NA_F, .sinr = NA_F,
     .tac = -1, .mcc = -1, .mnc = -1, .bw_mhz = -1,
-};
-static struct serving g_nr = {
+}, {
+    .rat = "LTE", .pci = NA_I, .arfcn = -1, .rsrp = NA_F, .rsrq = NA_F, .rssi = NA_F, .sinr = NA_F,
+    .tac = -1, .mcc = -1, .mnc = -1, .bw_mhz = -1,
+}, {
+    .rat = "LTE", .pci = NA_I, .arfcn = -1, .rsrp = NA_F, .rsrq = NA_F, .rssi = NA_F, .sinr = NA_F,
+    .tac = -1, .mcc = -1, .mnc = -1, .bw_mhz = -1,
+}};
+static struct serving g_nr_by_sim[DIAG_SIM_STATES] = {{
     .rat = "NR", .pci = NA_I, .arfcn = -1, .rsrp = NA_F, .rsrq = NA_F, .rssi = NA_F, .sinr = NA_F,
     .tac = -1, .mcc = -1, .mnc = -1, .bw_mhz = -1,
-};
+}, {
+    .rat = "NR", .pci = NA_I, .arfcn = -1, .rsrp = NA_F, .rsrq = NA_F, .rssi = NA_F, .sinr = NA_F,
+    .tac = -1, .mcc = -1, .mnc = -1, .bw_mhz = -1,
+}, {
+    .rat = "NR", .pci = NA_I, .arfcn = -1, .rsrp = NA_F, .rsrq = NA_F, .rssi = NA_F, .sinr = NA_F,
+    .tac = -1, .mcc = -1, .mnc = -1, .bw_mhz = -1,
+}};
+#define g_lte (g_lte_by_sim[g_cur_sim])
+#define g_nr (g_nr_by_sim[g_cur_sim])
 
 /* JSON helpers */
 /* Keep the maximum collector JSON line within the Android reader's 8 KiB limit. */
 struct jb { char b[8192]; int n; };
+static void jb_subscription(struct jb *j, int sim) {
+    int verified = sim >= 0 && sim < DIAG_SIM_COUNT;
+    j->n += snprintf(j->b + j->n, sizeof(j->b) - (size_t)j->n,
+                     ",\"sim\":%d,\"dci_source\":\"%s\"", verified ? sim + 1 : 0,
+                     verified ? "tagged" : "untagged");
+    if (verified)
+        j->n += snprintf(j->b + j->n, sizeof(j->b) - (size_t)j->n,
+                         ",\"dci_extended\":true,\"subscription_id\":%d", sim + 1);
+}
 static void jb_init(struct jb *j, const char *type) {
     long long t = (long long)pkt_now_ms();
     j->n = snprintf(j->b, sizeof(j->b), "{\"t\":%lld,\"type\":\"%s\"", t, type);
+    if (g_in_rec) jb_subscription(j, g_cur_sim);
 }
 static void jb_add(struct jb *j, const char *fmt, ...) {
     if (j->n >= (int)sizeof(j->b) - 2) return;
@@ -315,10 +389,16 @@ static void jb_i(struct jb *j, const char *k, long long v) {
     if (v == NA_I) return;
     jb_add(j, ",\"%s\":%lld", k, v);
 }
+static void jb_hex(struct jb *j, const char *key, const uint8_t *data, int len, int max) {
+    jb_add(j, ",\"%s\":\"", key);
+    int count = len < max ? len : max;
+    for (int i = 0; i < count; i++) jb_add(j, "%02x%s", data[i], i + 1 < count ? " " : "");
+    jb_add(j, "\"");
+}
 static void jb_emit(struct jb *j) { jb_add(j, "}"); emit_locked(j->b); }
 
 #define QMDL_LIMIT (128LL * 1024 * 1024)
-static int g_qmdl_fd = -1, g_qmdl_error, g_qmdl_limit;
+static int g_qmdl_fd = -1, g_qmdl_error, g_qmdl_limit, g_qmdl_raw;
 static long long g_qmdl_bytes, g_qmdl_packets;
 static uint8_t g_qmdl_buffer[256 * 1024];
 static size_t g_qmdl_pending_bytes;
@@ -372,15 +452,40 @@ static void qmdl_flush(int fd) {
     g_qmdl_pending_packets = 0;
 }
 
+/* DLF keeps the DCI log item unchanged: little-endian total length, log code,
+   8-byte timestamp, payload, concatenated back to back. No HDLC, no CRC, and
+   no 0x10 0x00 command header. 0x7D and 0x7E stay literal. This is the record
+   sequence described by QCSuper --dlf-dump/--dlf-read (GPLv3) and SCAT
+   parse_dlf (GPL-2.0-or-later). The writer below is independent of those
+   programs and does not include their code. */
+static int dlf_record_ok(const uint8_t *rec, uint16_t len) {
+    if (!rec || len < 12) return 0;
+    uint16_t declared = (uint16_t)rec[0] | ((uint16_t)rec[1] << 8);
+    return declared == len;
+}
+
 static void qmdl_write_locked(const uint8_t *rec, uint16_t len) {
     if (g_qmdl_fd < 0 || g_qmdl_limit || g_qmdl_error) return;
-    size_t max_size = 2 * ((size_t)len + 6) + 1;
-    if (max_size > sizeof(g_qmdl_buffer) - g_qmdl_pending_bytes) {
-        qmdl_flush(g_qmdl_fd);
-        if (g_qmdl_error) return;
+    size_t size;
+    if (g_qmdl_raw) {
+        /* A mismatched length would make the next record unreadable. Drop it. */
+        if (!dlf_record_ok(rec, len)) return;
+        size = len;
+        if (size > sizeof(g_qmdl_buffer) - g_qmdl_pending_bytes) {
+            qmdl_flush(g_qmdl_fd);
+            if (g_qmdl_error) return;
+        }
+        if (g_qmdl_bytes + (long long)size > QMDL_LIMIT) { g_qmdl_limit = 1; return; }
+        for (size_t i = 0; i < size; i++) g_qmdl_buffer[g_qmdl_pending_bytes + i] = rec[i];
+    } else {
+        size_t max_size = 2 * ((size_t)len + 6) + 1;
+        if (max_size > sizeof(g_qmdl_buffer) - g_qmdl_pending_bytes) {
+            qmdl_flush(g_qmdl_fd);
+            if (g_qmdl_error) return;
+        }
+        size = qmdl_frame(rec, len, g_qmdl_buffer + g_qmdl_pending_bytes);
+        if (g_qmdl_bytes + (long long)size > QMDL_LIMIT) { g_qmdl_limit = 1; return; }
     }
-    size_t size = qmdl_frame(rec, len, g_qmdl_buffer + g_qmdl_pending_bytes);
-    if (g_qmdl_bytes + (long long)size > QMDL_LIMIT) { g_qmdl_limit = 1; return; }
     g_qmdl_pending_bytes += size;
     g_qmdl_pending_packets++;
     g_qmdl_bytes += (long long)size;
@@ -396,9 +501,24 @@ static void unknown_layout(uint16_t code, uint32_t ver, const uint8_t *body, int
         for (int i = 0; i < s->nwarned; i++) if (s->warned_vers[i] == ver) return;
         if (s->nwarned < 8) s->warned_vers[s->nwarned++] = ver;
     }
+    /* The first 64 body bytes settle layout questions offline: header, the
+       version field, and at least the first record of a 24-byte-stride carrier
+       table (0xB9A7 header 24 + carrier 24). A 16-byte head was not enough to
+       tell which carrier field a v0x30002 table failed on. Full frames are
+       already preserved by QMDL capture. Layout failures are deduplicated per
+       (code, ver), so this stays a handful of one-line records per session. */
+    char head[64 * 3 + 1] = {0};
+    int hn = (blen > 64) ? 64 : blen;
+    if (hn < 0 || !body) hn = 0;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < hn; i++) {
+        head[i * 3] = hex[body[i] >> 4];
+        head[i * 3 + 1] = hex[body[i] & 0xf];
+        head[i * 3 + 2] = (i + 1 < hn) ? ' ' : '\0';
+    }
     struct jb j; jb_init(&j, "unknown_layout");
-    jb_add(&j, ",\"code\":\"0x%04X\",\"ver\":\"0x%x\",\"len\":%d,\"why\":\"%s\"", code, ver, blen, why);
-    (void)body;
+    jb_add(&j, ",\"code\":\"0x%04X\",\"ver\":\"0x%x\",\"len\":%d,\"why\":\"%s\",\"head\":\"%s\"",
+           code, ver, blen, why, head);
     jb_emit(&j);
 }
 
@@ -411,6 +531,22 @@ static void layout_seen(uint16_t code, uint32_t ver, const uint8_t *body, int bl
     struct jb j; jb_init(&j, "layout_seen");
     jb_add(&j, ",\"code\":\"0x%04X\",\"ver\":\"0x%x\",\"len\":%d", code, ver, blen);
     (void)body;
+    jb_emit(&j);
+}
+
+/* Report accepted fixed-capacity table variants once per code/version/length. */
+static void layout_variant(uint16_t code, uint32_t ver, int blen, int records) {
+    static struct { uint16_t code; uint32_t ver; int blen; } seen[16];
+    static int nseen;
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].code == code && seen[i].ver == ver && seen[i].blen == blen) return;
+    if (nseen == 16) return;
+    seen[nseen].code = code;
+    seen[nseen].ver = ver;
+    seen[nseen++].blen = blen;
+    struct jb j; jb_init(&j, "layout_variant");
+    jb_add(&j, ",\"code\":\"0x%04X\",\"ver\":\"0x%x\",\"len\":%d,\"records\":%d",
+           code, ver, blen, records);
     jb_emit(&j);
 }
 
@@ -449,13 +585,7 @@ static double nr_freq(long n) {
     if (n < 2016667) return 3000.0 + (n - 600000) * 0.015;
     return 24250.08 + (n - 2016667) * 0.06;
 }
-static int nr_band_guess(long n) {
-    static const struct { long lo, hi; int b; } t[] = {
-        {151600,160600,28},{173800,178800,5},{185000,192000,8},{361000,376000,3},{422000,434000,1},
-        {499200,537999,41},{620000,653333,78},{653334,680000,77},{693334,733333,79},{2054166,2104165,258}};
-    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) if (n >= t[i].lo && n <= t[i].hi) return t[i].b;
-    return 0;
-}
+#include "nr_band_guess.h"
 static double q7(uint32_t v) {
     if (v == 0) return NA_F;
     int integer = (int)((v >> 7) & 0xff);
@@ -463,19 +593,41 @@ static double q7(uint32_t v) {
     return r;
 }
 
+/* Recent measurement-report triggers, kept so a following handover can be
+   attributed to the report whose best neighbor it switched to. */
+struct mr_recent { int rat; int meas; int best_pc; long long t; };
+static struct mr_recent g_mr_recent_by_sim[DIAG_SIM_STATES][8];
+static int g_mr_head_by_sim[DIAG_SIM_STATES];
+#define g_mr_recent (g_mr_recent_by_sim[g_cur_sim])
+#define g_mr_head (g_mr_head_by_sim[g_cur_sim])
+
 /* serving cell change tracking */
 static void serving_update(struct serving *s, int pci, long arfcn, const char *src) {
     if (pci < 0 || pci > 1007) return;
     if (pci == 0 && arfcn == 0) return; /* 1.5: transitional RRC packets with no cell (pci 0 / arfcn 0) */
     if (s->pci != NA_I && (s->pci != pci || (arfcn >= 0 && s->arfcn >= 0 && s->arfcn != arfcn))) {
+        long long t = mono_ms();
+        int tmeas = 0, ttarget = 0;
+        for (int i = 0; i < 8; i++) {
+            const struct mr_recent *m = &g_mr_recent[i];
+            if (!m->t) continue;
+            if (m->rat != (s->rat[0] == 'N')) continue;
+            if (m->best_pc != pci) continue;
+            if (t - m->t > 2500) continue;
+            tmeas = m->meas;
+            ttarget = m->best_pc;
+            break;
+        }
         struct jb j; jb_init(&j, "cell_change");
         jb_add(&j, ",\"rat\":\"%s\",\"from_pci\":%d,\"from_arfcn\":%ld,\"to_pci\":%d,\"to_arfcn\":%ld,\"src\":\"%s\"",
                s->rat, s->pci, s->arfcn, pci, arfcn >= 0 ? arfcn : s->arfcn, src);
+        if (tmeas) jb_add(&j, ",\"triggered_by\":{\"meas_id\":%d,\"target_pci\":%d}", tmeas, ttarget);
         jb_emit(&j);
         s->rsrp = s->rsrq = s->rssi = s->sinr = NA_F;
         s->t_meas = s->t_sinr = s->t_cell = 0;
         s->sinr_prio = 0;
-        s->src[0] = s->sinr_src[0] = 0;
+        s->sinr_rx_mask = 0;
+        s->src[0] = s->sinr_src[0] = s->sinr_agg[0] = 0;
         s->band = 0;
         s->bw_mhz = s->mcc = s->mnc = -1;
         s->mnc_digits = 0;
@@ -574,9 +726,11 @@ static const char *msg_type(int nr, int ch, const uint8_t *m, int len) {
 
 /* The masked field tree is for the signaling page. Compact fields remain the signal page's input. */
 #include "sigdec.c"
+#include "signal_hex.h"
 
 static char g_signal_tree[262144];
-static char g_signal_json[2 * sizeof(g_signal_tree) + 8192];
+static char g_signal_tree_private[262144];
+static char g_signal_json[4 * sizeof(g_signal_tree) + 65536];
 
 static void signal_json_string(int *offset, const char *value) {
     int p = *offset;
@@ -597,10 +751,19 @@ static void signal_json_string(int *offset, const char *value) {
     *offset = p;
 }
 
-static void emit_signaling(struct jb *j, const struct sd_out *out, int incomplete,
-                           const char *name, const char *nested_nas) {
+static void emit_signaling(struct jb *j, const struct sd_out *out, const struct sd_out *private_out, int incomplete,
+                           const char *name, const char *nested_nas, const uint8_t *pdu, int pdu_len) {
     int n = snprintf(g_signal_json, sizeof(g_signal_json), "%s,\"decode_incomplete\":%s",
                      j->b, incomplete ? "true" : "false");
+    /* Raw PDU for the copy action (#56). It carries unmasked identities, so the
+       app keeps it out of the journal and diagnostic export. */
+    if (pdu && pdu_len > 0) {
+        int truncated = 0;
+        n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"pdu_hex\":\"");
+        n += signal_hex_encode(g_signal_json + n, (int)sizeof(g_signal_json) - n - 64, pdu, pdu_len, &truncated);
+        g_signal_json[n++] = '"';
+        if (truncated) n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"pdu_truncated\":true");
+    }
     if (name && name[0]) {
         n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"display_msg\":");
         signal_json_string(&n, name);
@@ -612,6 +775,10 @@ static void emit_signaling(struct jb *j, const struct sd_out *out, int incomplet
     if (out->n) {
         n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"decoded_tree\":");
         signal_json_string(&n, out->b);
+    }
+    if (private_out && private_out->n) {
+        n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n, ",\"decoded_tree_private\":");
+        signal_json_string(&n, private_out->b);
     }
     g_signal_json[n++] = '}';
     g_signal_json[n] = 0;
@@ -635,8 +802,49 @@ static const char *signaling_root(int nr, int ch) {
     }
 }
 
-static void add_meas_config(struct jb *j, const struct sd_meas_config *m) {
-    if (!(m->removed_objects | m->removed_ids | m->removed_reports | m->objects_present | m->ids_present)) return;
+/* Measurement trigger thresholds as reported ranges (TS 36.133 / 38.133):
+   LTE RSRP 0..97 -> -140..-43 dBm, NR RSRP 0..126 -> -156..-31 dBm; RSRQ and
+   NR SINR in 0.5 dB steps (LTE RSRQ 0..34 from -19.5 dB, NR RSRQ 0..126 from
+   -43 dB, NR SINR 0..126 from -23 dB). 127 in NR means infinity. */
+static double meas_threshold_db(int nr, int quantity, int raw) {
+    switch (quantity) {
+    case SD_Q_RSRP:
+        if (nr) return raw >= 127 ? NA_F : -156.0 + raw;
+        return raw > 97 ? NA_F : -140.0 + raw;
+    case SD_Q_RSRQ:
+        if (nr) return raw >= 127 ? NA_F : -43.0 + 0.5 * raw;
+        return raw > 34 ? NA_F : -19.5 + 0.5 * raw;
+    case SD_Q_SINR:
+        return raw >= 127 ? NA_F : -23.0 + 0.5 * raw;
+    default:
+        return NA_F;
+    }
+}
+
+static const char *meas_quantity_name(int quantity) {
+    switch (quantity) {
+    case SD_Q_RSRP: return "RSRP";
+    case SD_Q_RSRQ: return "RSRQ";
+    case SD_Q_SINR: return "SINR";
+    default: return "";
+    }
+}
+
+/* The measId linking to a report config; the network normally writes the
+   measIdToAddModList after the report list, so this is resolved at emit time. */
+static int meas_link_for_report(const struct sd_meas_config *m, int report_id, int *object_id) {
+    for (int id = 1; id <= SD_MEAS_LIMIT; id++) {
+        if (!(m->ids_present & (UINT64_C(1) << (id - 1)))) continue;
+        if (m->links[id].report_id != report_id) continue;
+        *object_id = m->links[id].object_id;
+        return id;
+    }
+    return 0;
+}
+
+static void add_meas_config(struct jb *j, int nr, const struct sd_meas_config *m) {
+    if (!(m->removed_objects | m->removed_ids | m->removed_reports | m->objects_present | m->ids_present |
+          m->reports_present)) return;
     jb_add(j, ",\"meas_config\":{");
     int first = 1;
     const uint64_t removed[] = { m->removed_objects, m->removed_ids, m->removed_reports };
@@ -681,20 +889,257 @@ static void add_meas_config(struct jb *j, const struct sd_meas_config *m) {
             head = 0;
         }
         jb_add(j, "]");
+        first = 0;
+    }
+    if (m->reports_present) {
+        jb_add(j, "%s\"reports\":[", first ? "" : ",");
+        int head = 1;
+        for (int id = 1; id <= SD_MEAS_LIMIT; id++) {
+            if (!(m->reports_present & (UINT64_C(1) << (id - 1)))) continue;
+            const struct sd_meas_report *r = &m->reports[id];
+            jb_add(j, "%s{\"id\":%d", head ? "" : ",", id);
+            head = 0;
+            if (r->event[0]) jb_add(j, ",\"event\":\"%s\"", r->event);
+            if (r->quantity != SD_Q_NONE)
+                jb_add(j, ",\"quantity\":\"%s\"", meas_quantity_name(r->quantity));
+            if (r->has_threshold) {
+                jb_add(j, ",\"threshold_raw\":%d", r->threshold);
+                double db = meas_threshold_db(nr, r->quantity, r->threshold);
+                if (db != NA_F) {
+                    if (r->quantity == SD_Q_RSRP) jb_f(j, "threshold_dbm", db);
+                    else jb_f(j, "threshold_db", db);
+                }
+            }
+            if (r->has_hysteresis) jb_i(j, "hysteresis_db", r->hysteresis);
+            if (r->has_ttt) jb_i(j, "ttt_ms", r->ttt_ms);
+            if (r->has_offset) jb_i(j, "offset_db", r->offset_db);
+            jb_add(j, "}");
+        }
+        jb_add(j, "]");
     }
     jb_add(j, "}");
 }
 
+/* Fingerprint of one MeasConfig: an unchanged configuration re-sent by a later
+   reconfiguration (handover, periodic RRC) is not repeated as a new event. */
+static uint64_t meas_config_fingerprint(int nr, const struct sd_meas_config *m) {
+    uint64_t h = 1469598103934665603ULL ^ (uint64_t)(nr + 1);
+    for (int id = 1; id <= SD_MEAS_LIMIT; id++) {
+        if (!(m->reports_present & (UINT64_C(1) << (id - 1)))) continue;
+        const struct sd_meas_report *r = &m->reports[id];
+        uint64_t v = (uint64_t)id * 131 + (uint64_t)(r->quantity + 1);
+        for (const char *p = r->event; *p; p++) v = v * 31 + (unsigned char)*p;
+        v = v * 31 + (uint64_t)r->threshold + (r->has_threshold ? 199 : 0);
+        v = v * 31 + (uint64_t)r->hysteresis + (r->has_hysteresis ? 199 : 0);
+        v = v * 31 + (uint64_t)r->ttt_ms + (r->has_ttt ? 199 : 0);
+        v = v * 31 + (uint64_t)(r->offset_db + 40) + (r->has_offset ? 199 : 0);
+        h ^= v;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/* Emit one event per report config so the signaling event feed shows what the
+   network asked the UE to measure (A1-A6 / B1-B2 thresholds, hysteresis, TTT
+   and the A3/A6 offset). */
+static void emit_meas_config_events(int nr, const struct sd_meas_config *m) {
+    static uint64_t last_fingerprint[DIAG_SIM_STATES][2];
+    static int have_fingerprint[DIAG_SIM_STATES][2];
+    if (!m->reports_present) return;
+    uint64_t fp = meas_config_fingerprint(nr, m);
+    if (have_fingerprint[g_cur_sim][nr] && fp == last_fingerprint[g_cur_sim][nr]) return;
+    last_fingerprint[g_cur_sim][nr] = fp;
+    have_fingerprint[g_cur_sim][nr] = 1;
+    const struct serving *s = nr ? &g_nr : &g_lte;
+    for (int id = 1; id <= SD_MEAS_LIMIT; id++) {
+        if (!(m->reports_present & (UINT64_C(1) << (id - 1)))) continue;
+        const struct sd_meas_report *r = &m->reports[id];
+        int object_id = 0;
+        int meas_id = meas_link_for_report(m, id, &object_id);
+        const char *event = r->event;
+        const char *short_event = !strncmp(event, "event", 5) ? event + 5 : event;
+        struct jb j;
+        jb_init(&j, "event");
+        jb_add(&j, ",\"rat\":\"%s\",\"event\":\"meas_config\",\"msg\":\"MeasConfig\""
+                    ",\"display_msg\":\"MeasConfig %s\"", nr ? "NR" : "LTE",
+               short_event[0] ? short_event : "?");
+        if (meas_id) jb_i(&j, "meas_id", meas_id);
+        jb_i(&j, "report_id", id);
+        if (object_id) jb_i(&j, "object_id", object_id);
+        if (r->event[0]) jb_add(&j, ",\"meas_event\":\"%s\"", short_event);
+        if (r->quantity != SD_Q_NONE)
+            jb_add(&j, ",\"quantity\":\"%s\"", meas_quantity_name(r->quantity));
+        if (r->has_threshold) {
+            jb_i(&j, "threshold_raw", r->threshold);
+            double db = meas_threshold_db(nr, r->quantity, r->threshold);
+            if (db != NA_F) {
+                if (r->quantity == SD_Q_RSRP) jb_f(&j, "threshold_dbm", db);
+                else jb_f(&j, "threshold_db", db);
+            }
+        }
+        if (r->has_hysteresis) jb_i(&j, "hysteresis_db", r->hysteresis);
+        if (r->has_ttt) jb_i(&j, "ttt_ms", r->ttt_ms);
+        if (r->has_offset) jb_i(&j, "offset_db", r->offset_db);
+        if (s->pci >= 0) jb_i(&j, "pci", s->pci);
+        if (s->arfcn >= 0) jb_i(&j, "arfcn", s->arfcn);
+        if (object_id > 0 && object_id <= SD_MEAS_LIMIT &&
+            (m->objects_present & (UINT64_C(1) << (object_id - 1)))) {
+            const struct sd_meas_object *o = &m->objects[object_id];
+            if (o->rat == 2 && o->earfcn >= 0) jb_i(&j, "object_earfcn", o->earfcn);
+            else if (o->rat == 1 && o->ssb >= 0) jb_i(&j, "object_arfcn", o->ssb);
+        }
+        jb_emit(&j);
+    }
+}
+
+/* The measurement report's own read-out, used to tie a report to the
+   MeasConfig that produced it and to the cell a handover went to. */
+struct mr_out {
+    int meas_id;
+    int serving_rsrp;   /* RSRP range index of the PCell; -1 unknown */
+    int best_rsrp;      /* highest neighbor RSRP index; -1 none */
+    int best_pci;       /* neighbor with the highest RSRP; -1 none */
+    int neighbor_count;
+};
+
+/* Current MeasConfig applied by the network, kept across messages so a
+   measurementReport can be matched to the trigger that defined it. */
+static struct sd_meas_config g_meas_cfg_by_sim[DIAG_SIM_STATES][2];
+#define g_meas_cfg (g_meas_cfg_by_sim[g_cur_sim])
+
+static void meas_state_apply(int nr, const struct sd_meas_config *src) {
+    struct sd_meas_config *dst = &g_meas_cfg[nr];
+    for (int id = 1; id <= SD_MEAS_LIMIT; id++) {
+        uint64_t bit = UINT64_C(1) << (id - 1);
+        if (src->removed_objects & bit) {
+            dst->objects_present &= ~bit;
+            dst->objects[id] = (struct sd_meas_object){ 0, -1, -1, -1 };
+        }
+        if (src->removed_reports & bit) {
+            dst->reports_present &= ~bit;
+            dst->reports[id] = (struct sd_meas_report){ 0 };
+        }
+        if (src->removed_ids & bit) {
+            dst->ids_present &= ~bit;
+            dst->links[id] = (struct sd_meas_link){ 0 };
+        }
+        if (src->objects_present & bit) { dst->objects[id] = src->objects[id]; dst->objects_present |= bit; }
+        if (src->ids_present & bit) { dst->links[id] = src->links[id]; dst->ids_present |= bit; }
+        if (src->reports_present & bit) { dst->reports[id] = src->reports[id]; dst->reports_present |= bit; }
+    }
+}
+
+/* The report config a measId is linked to, with its object id; NULL if unset. */
+static const struct sd_meas_report *meas_report_for(int nr, int meas_id, int *object_id) {
+    const struct sd_meas_config *m = &g_meas_cfg[nr];
+    if (meas_id < 1 || meas_id > SD_MEAS_LIMIT ||
+        !(m->ids_present & (UINT64_C(1) << (meas_id - 1)))) return NULL;
+    int rid = m->links[meas_id].report_id;
+    int oid = m->links[meas_id].object_id;
+    if (rid < 1 || rid > SD_MEAS_LIMIT || !(m->reports_present & (UINT64_C(1) << (rid - 1)))) return NULL;
+    if (object_id) *object_id = oid;
+    return &m->reports[rid];
+}
+
+/* Emit one event per measurement report that names a best neighbor, linking it
+   to the configured trigger (A1-A6 / B1-B2) and the RSRP lead over the serving
+   cell. Kept in a small ring so the next cell_change can be attributed. */
+static void emit_mr_trigger(int nr, const struct mr_out *mr) {
+    long long now = mono_ms();
+    for (int i = 0; i < 8; i++) {
+        const struct mr_recent *r = &g_mr_recent[i];
+        if (!r->t) continue;
+        if (r->rat != nr || r->meas != mr->meas_id) continue;
+        if (now - r->t > 5000) continue;
+        return;   /* identical report already emitted in the last 5 s */
+    }
+    int object_id = 0;
+    const struct sd_meas_report *rp = meas_report_for(nr, mr->meas_id, &object_id);
+    const char *event = rp ? rp->event : "";
+    const char *short_event = !strncmp(event, "event", 5) ? event + 5 : event;
+    const struct serving *s = nr ? &g_nr : &g_lte;
+    struct jb j;
+    jb_init(&j, "event");
+    jb_add(&j, ",\"rat\":\"%s\",\"event\":\"mr_trigger\",\"msg\":\"MeasurementReport\",\"display_msg\":\"MR %d\"",
+           nr ? "NR" : "LTE", mr->meas_id);
+    jb_i(&j, "meas_id", mr->meas_id);
+    if (rp && rp->event[0]) jb_add(&j, ",\"report\":\"%s\"", short_event);
+    if (rp && rp->has_offset) jb_i(&j, "offset_db", rp->offset_db);
+    if (rp && rp->has_threshold) {
+        jb_i(&j, "threshold_raw", rp->threshold);
+        double db = meas_threshold_db(nr, rp->quantity, rp->threshold);
+        if (db != NA_F) {
+            if (rp->quantity == SD_Q_RSRP) jb_f(&j, "threshold_dbm", db);
+            else jb_f(&j, "threshold_db", db);
+        }
+    }
+    if (object_id) jb_i(&j, "object_id", object_id);
+    if (mr->best_pci >= 0) jb_i(&j, "best_pci", mr->best_pci);
+    if (mr->serving_rsrp >= 0 && mr->best_rsrp >= 0) {
+        double sv = meas_threshold_db(nr, SD_Q_RSRP, mr->serving_rsrp);
+        double bv = meas_threshold_db(nr, SD_Q_RSRP, mr->best_rsrp);
+        if (sv != NA_F && bv != NA_F) jb_f(&j, "best_delta_db", bv - sv);
+    }
+    if (s->pci >= 0) jb_i(&j, "pci", s->pci);
+    if (s->arfcn >= 0) jb_i(&j, "arfcn", s->arfcn);
+    jb_emit(&j);
+    g_mr_recent[g_mr_head] = (struct mr_recent){ nr, mr->meas_id, mr->best_pci, now };
+    g_mr_head = (g_mr_head + 1) & 7;
+}
+
+/* Broadcast reselection parameters: emit one event per changed set of
+   SIB3/5 (LTE) or SIB2/4/5 (NR) parameters, with the serving cell context. */
+static void emit_reselection_event(int nr, const struct sd_sib_info *sib, int pci) {
+    static uint64_t last_fingerprint[DIAG_SIM_STATES][2];
+    static int have_fingerprint[DIAG_SIM_STATES][2];
+    const struct sd_reselection *rs = &sib->resel;
+    uint64_t fp = 1469598103934665603ULL ^ (uint64_t)(nr + 1) ^ ((uint64_t)sib->mask << 5);
+    fp = fp * 31 + (uint64_t)rs->q_hyst + (rs->has_q_hyst ? 199 : 0);
+    fp = fp * 31 + (uint64_t)rs->priority + (rs->has_priority ? 199 : 0);
+    fp = fp * 31 + (uint64_t)rs->t_reselect + (rs->has_t_reselect ? 199 : 0);
+    fp = fp * 31 + (uint64_t)rs->s_intra_search + (rs->has_s_intra ? 199 : 0);
+    fp = fp * 31 + (uint64_t)rs->thresh_serving_low + (rs->has_thresh_serving_low ? 199 : 0);
+    fp = fp * 31 + (uint64_t)rs->thresh_x_high + (rs->has_thresh_x_high ? 199 : 0);
+    fp = fp * 31 + (uint64_t)rs->thresh_x_low + (rs->has_thresh_x_low ? 199 : 0);
+    if (have_fingerprint[g_cur_sim][nr] && fp == last_fingerprint[g_cur_sim][nr]) return;
+    last_fingerprint[g_cur_sim][nr] = fp;
+    have_fingerprint[g_cur_sim][nr] = 1;
+    const struct serving *s = nr ? &g_nr : &g_lte;
+    struct jb j;
+    jb_init(&j, "event");
+    jb_add(&j, ",\"rat\":\"%s\",\"event\":\"reselection\",\"msg\":\"SystemInformation\""
+                ",\"display_msg\":\"SIB reselection\"", nr ? "NR" : "LTE");
+    jb_i(&j, "sib_mask", (int)sib->mask);
+    if (rs->has_q_hyst) jb_i(&j, "q_hyst_db", rs->q_hyst);
+    if (rs->has_priority) jb_i(&j, "priority", rs->priority);
+    if (rs->has_t_reselect) jb_i(&j, "t_reselect_s", rs->t_reselect);
+    if (rs->has_s_intra) jb_i(&j, "s_intra_search_db", rs->s_intra_search);
+    if (rs->has_thresh_serving_low) jb_i(&j, "thresh_serving_low_db", rs->thresh_serving_low);
+    if (rs->has_thresh_x_high) jb_i(&j, "thresh_x_high_db", rs->thresh_x_high);
+    if (rs->has_thresh_x_low) jb_i(&j, "thresh_x_low_db", rs->thresh_x_low);
+    if (s->pci >= 0) jb_i(&j, "pci", s->pci);
+    if (s->arfcn >= 0) jb_i(&j, "arfcn", s->arfcn);
+    jb_emit(&j);
+}
+
 static void add_measurement_report(struct jb *j, int nr, int serving_pci, const uint8_t *b, int n,
-                                   int lte_pcell_sinr);
+                                   int lte_pcell_sinr, struct mr_out *mr);
 
 static void emit_rrc_signaling(struct jb *j, int nr, int ch, int pci, const uint8_t *pdu, int len, int can_decode) {
     const char *root = can_decode ? signaling_root(nr, ch) : NULL;
     struct sd_summary summary = {0};
     struct sd_out out = { g_signal_tree, 0, sizeof(g_signal_tree), 0 };
-    int incomplete = !root || sd_decode(nr ? "NR" : "LTE", root, pdu, len, 0, &out, 0, &summary);
-    if (root && ch == CH_UL_DCCH && summary.message && !strcmp(summary.message, "measurementReport"))
-        add_measurement_report(j, nr, pci, pdu, len, incomplete ? -1 : summary.lte_pcell_sinr_plus_one - 1);
+    struct sd_out private_out = { g_signal_tree_private, 0, sizeof(g_signal_tree_private), 0 };
+    int incomplete = !root || sd_decode(nr ? "NR" : "LTE", root, pdu, len, 0, 0, &out, 0, &summary);
+    if (root && strstr(out.b, "已隐藏")) {
+        sd_decode(nr ? "NR" : "LTE", root, pdu, len, 0, 1, &private_out, 0, NULL);
+    }
+    if (root && ch == CH_UL_DCCH && summary.message && !strcmp(summary.message, "measurementReport")) {
+        struct mr_out mr = { .meas_id = 0, .serving_rsrp = -1, .best_rsrp = -1, .best_pci = -1 };
+        add_measurement_report(j, nr, pci, pdu, len,
+            incomplete ? -1 : summary.lte_pcell_sinr_plus_one - 1, &mr);
+        if (!incomplete && mr.meas_id > 0) emit_mr_trigger(nr, &mr);
+    }
     if (out.trunc) {
         out.trunc = 0;
         sd_put(&out, "\n<内容过长，已截断>\n");
@@ -729,6 +1174,23 @@ static void emit_rrc_signaling(struct jb *j, int nr, int ch, int pci, const uint
         }
         jb_add(j, "}");
     }
+    /* Broadcast reselection parameters from SIB3/SIB5 (LTE) or SIB2/4/5 (NR). */
+    if (!incomplete && summary.sib.mask) {
+        const struct sd_reselection *rs = &summary.sib.resel;
+        if (rs->has_q_hyst || rs->has_priority || rs->has_t_reselect || rs->has_s_intra ||
+            rs->has_thresh_serving_low || rs->has_thresh_x_high || rs->has_thresh_x_low) {
+            jb_add(j, ",\"reselection_config\":{\"sib_mask\":%d", (int)summary.sib.mask);
+            if (rs->has_q_hyst) jb_i(j, "q_hyst_db", rs->q_hyst);
+            if (rs->has_priority) jb_i(j, "priority", rs->priority);
+            if (rs->has_t_reselect) jb_i(j, "t_reselect_s", rs->t_reselect);
+            if (rs->has_s_intra) jb_i(j, "s_intra_search_db", rs->s_intra_search);
+            if (rs->has_thresh_serving_low) jb_i(j, "thresh_serving_low_db", rs->thresh_serving_low);
+            if (rs->has_thresh_x_high) jb_i(j, "thresh_x_high_db", rs->thresh_x_high);
+            if (rs->has_thresh_x_low) jb_i(j, "thresh_x_low_db", rs->thresh_x_low);
+            jb_add(j, "}");
+            emit_reselection_event(nr, &summary.sib, pci);
+        }
+    }
     if (!incomplete && summary.access_present) {
         static const char *const fields[SD_ACCESS_FIELDS] = {
             "p_max_dbm", "q_rx_lev_min_dbm", "prach_cfg_index", "prach_root",
@@ -755,7 +1217,11 @@ static void emit_rrc_signaling(struct jb *j, int nr, int ch, int pci, const uint
         jb_add(j, "}");
     }
     /* A length-delimited unknown extension after a complete MeasConfig does not erase it. */
-    if (summary.meas_complete) add_meas_config(j, &summary.meas);
+    if (summary.meas_complete) {
+        add_meas_config(j, nr, &summary.meas);
+        meas_state_apply(nr, &summary.meas);
+        emit_meas_config_events(nr, &summary.meas);
+    }
     if (summary.plmn_count && !summary.plmn_invalid) {
         jb_add(j, ",\"broadcast_plmns\":[");
         for (int i = 0; i < summary.plmn_count; i++) {
@@ -770,7 +1236,13 @@ static void emit_rrc_signaling(struct jb *j, int nr, int ch, int pci, const uint
             jb_i(j, "pcell_sinr_index", summary.lte_pcell_sinr_plus_one - 1);
         if (summary.suspended) jb_add(j, ",\"rrc_suspended\":true");
     }
-    emit_signaling(j, &out, incomplete, summary.message, summary.nas);
+    /* Presence of a sync/mobility IE is a handover command. A Complete does not set this. */
+    if (summary.mobility_flags & 1) jb_add(j, ",\"reconfiguration_with_sync\":true");
+    if (summary.mobility_flags & 2) jb_add(j, ",\"mobility_control_info\":true");
+    if (summary.mobility_flags) jb_add(j, ",\"mobility_command\":true");
+    if (summary.target_pci_plus_one) jb_i(j, "target_pci", summary.target_pci_plus_one - 1);
+    if (summary.reest_handover_failure) jb_add(j, ",\"reestablishment_cause\":\"handoverFailure\"");
+    emit_signaling(j, &out, &private_out, incomplete, summary.message, summary.nas, pdu, len);
 }
 
 enum { RRC_SEGMENT_LAST = 7 };
@@ -780,7 +1252,8 @@ struct signal_segments {
     long arfcn;
     int64_t updated;
 };
-static struct signal_segments g_signal_segments[2][2];
+static struct signal_segments g_signal_segments_by_sim[DIAG_SIM_STATES][2][2];
+#define g_signal_segments (g_signal_segments_by_sim[g_cur_sim])
 
 static int join_signal_segments(int nr, int seg, int ch, int pci, long arfcn, int rbid,
                                 const uint8_t **packet, int *len) {
@@ -838,8 +1311,38 @@ static void rrc_events(const char *rat, const char *msg) {
     jb_emit(&j);
 }
 
+/* Encode an MSB-first bit range without changing its bit order. */
+static int bits_hex(char *out, int cap, const uint8_t *buf, int len, int start, int width) {
+    static const char hex[] = "0123456789abcdef";
+    int digits = (width + 3) / 4;
+    if (!out || cap <= digits || width <= 0) return 0;
+    for (int i = 0; i < digits; i++) {
+        int remaining = width - i * 4;
+        int take = remaining >= 4 ? 4 : remaining;
+        int value = msbbits(buf, len, start + i * 4, take);
+        if (value < 0) return 0;
+        if (take < 4) value <<= 4 - take;
+        out[i] = hex[value & 0xF];
+    }
+    out[digits] = 0;
+    return 1;
+}
+
+static int bits_imsi_digits(char *out, int cap, const uint8_t *buf, int len, int start, int width) {
+    int digits = width / 4;
+    if (!out || cap <= digits || width % 4 != 0 || width <= 0) return 0;
+    for (int i = 0; i < digits; i++) {
+        int digit = msbbits(buf, len, start + i * 4, 4);
+        if (digit < 0 || digit > 9) return 0;
+        out[i] = (char)('0' + digit);
+    }
+    out[digits] = 0;
+    return 1;
+}
+
 /* Decode the base PCCH Paging list (TS 36.331 / 38.331, unaligned PER).
-   Only emit identifier types and access/domain flags. Skip the identity values. */
+   Identity values stay in the in-memory record for the opt-in detail view;
+   Kotlin diagnostic exports remove ue_identity_value before writing. */
 static void add_paging_details(struct jb *j, int nr, const uint8_t *b, int n) {
     int bit = nr ? 2 : 1; /* c1; NR also encodes the paging/spare1 choice */
     int option_bits = nr ? 3 : 4;
@@ -856,7 +1359,7 @@ static void add_paging_details(struct jb *j, int nr, const uint8_t *b, int n) {
         bit += count_bits;
     }
 
-    int identities[32], access[32];
+    int identities[32], access[32], identity_start[32], identity_width[32];
     for (int i = 0; i < count; i++) {
         if (msbbits(b, n, bit++, 1) != 0) return; /* PagingRecord extension */
         int non3gpp = nr ? msbbits(b, n, bit++, 1) : 0;
@@ -871,6 +1374,8 @@ static void add_paging_details(struct jb *j, int nr, const uint8_t *b, int n) {
             identity_bits = (digits + 6) * 4;
         }
         if (identity_bits > n * 8 - bit) return;
+        identity_start[i] = bit;
+        identity_width[i] = identity_bits;
         bit += identity_bits;
         access[i] = nr ? non3gpp : msbbits(b, n, bit++, 1);
         if (access[i] < 0) return;
@@ -882,6 +1387,11 @@ static void add_paging_details(struct jb *j, int nr, const uint8_t *b, int n) {
         const char *identity = nr ? (identities[i] ? "fullI-RNTI" : "ng-5G-S-TMSI")
                                   : (identities[i] ? "imsi" : "s-TMSI");
         jb_add(j, "%s{\"ue_identity_type\":\"%s\"", i ? "," : "", identity);
+        char identity_value[32];
+        int decoded = !nr && identities[i]
+            ? bits_imsi_digits(identity_value, sizeof(identity_value), b, n, identity_start[i], identity_width[i])
+            : bits_hex(identity_value, sizeof(identity_value), b, n, identity_start[i], identity_width[i]);
+        if (decoded) jb_add(j, ",\"ue_identity_value\":\"%s\"", identity_value);
         if (nr && access[i]) jb_add(j, ",\"accessType\":\"non3GPP\"");
         if (!nr) jb_add(j, ",\"cn-Domain\":\"%s\"", access[i] ? "cs" : "ps");
         jb_add(j, "}");
@@ -1112,7 +1622,7 @@ static void add_report_cell(struct jb *j, const struct report_cell *cell, int nr
 }
 
 static void add_measurement_report(struct jb *j, int nr, int serving_pci, const uint8_t *b, int n,
-                                   int lte_pcell_sinr) {
+                                   int lte_pcell_sinr, struct mr_out *mr) {
     struct per_reader r = { b, n, 5, 0, 8 * n }; /* UL-DCCH c1 and message choice */
     int critical = per_get(&r, nr ? 1 : 4); /* LTE criticalExtensions (1) and c1 choice (3). */
     if (r.error || critical) {
@@ -1174,6 +1684,17 @@ static void add_measurement_report(struct jb *j, int nr, int serving_pci, const 
     }
     if (!nr && extension && !r.error && can_read_extensions) {
         per_lte_meas_extensions(&r, LTE_MEAS_ID, &meas_id);
+    }
+    if (mr) {
+        mr->meas_id = meas_id;
+        mr->serving_rsrp = serving_count > 0 ? serving[0].ssb.rp : -1;
+        int br = -1, bp = -1;
+        for (int i = 0; i < neighbor_count; i++) {
+            if (neighbors[i].ssb.rp > br) { br = neighbors[i].ssb.rp; bp = neighbors[i].pci; }
+        }
+        mr->best_rsrp = br;
+        mr->best_pci = bp;
+        mr->neighbor_count = neighbor_count;
     }
     jb_add(j, ",\"measResults\":{\"measId\":%d,\"%s\":[", meas_id,
            nr ? "measResultServingMOList" : "measResultPCell");
@@ -1572,14 +2093,15 @@ static void parse_nr_rrc(const uint8_t *b, int n) {
 }
 
 /* --- 0xB0C2 LTE RRC serving cell info --- */
-static double lte_bw_mhz(int prbs) {
-    switch (prbs) {
-    case 6: return 1.4;
-    case 15: return 3;
-    case 25: return 5;
-    case 50: return 10;
-    case 75: return 15;
-    case 100: return 20;
+/* Bandwidth RB count (6/15/25/50/75/100) or 0xB184 0-5 code: MHz, else NA. */
+static double lte_bw_mhz(int raw) {
+    switch (raw) {
+    case 6: case 0: return 1.4;
+    case 15: case 1: return 3;
+    case 25: case 2: return 5;
+    case 50: case 3: return 10;
+    case 75: case 4: return 15;
+    case 100: case 5: return 20;
     default: return NA_F;
     }
 }
@@ -1683,19 +2205,16 @@ static void parse_lte_b17f(const uint8_t *b, int n) {
     snprintf(g_lte.src, sizeof(g_lte.src), "B17F");
 }
 
+#include "lte_b193_cell.h"
 /* --- 0xB193 LTE ML1 serving cell meas response (subpacket 0x19) --- */
-/* B193 subpacket 0x19 v66 (SM8750). Field replay and qcom-band-menu B193_LAYOUTS:
-   subpkt body: earfcn u32 @0, cell count in byte 4 low 3 bits, then cells of 144 bytes from byte 8.
-   cell: RX mask at byte 0, PCI at bit 64, CC at bit 76, serving flag at bit 79,
-         u32 @44 RSRP bits0-11 / filtered RSRP bits12-23 (x/16-180 dBm)  -> matches LTE measurementReport PCell RSRP
-         u32 @56 RSRQ bits0-9 / filtered RSRQ bits20-31 (x/16-30 dB)     -> matches MR RSRQ and B17F
-         u32 @68 RSSI bits0-10 (x/16-110 dBm)                              -> matches B17F RSSI
-   RX SINR: 10-bit codes at bits 832/842/864/874, expressed as code/10 - 20 dB. */
+/* Field offsets and the run10 QMDL cross-check live in lte_b193_cell.h.
+ * v36/v48/v50/v66 subpacket headers differ; see parse_lte_b193 below. */
 /* 2.3: in RRC connected B193 arrives ~75x/s (run9: 12,825 packets in 170 s, 5.5 MB/h of JSON). The serving cell
    state still updates on every packet; the lte_meas JSON line is limited to one per cell every 500 ms with the mean
    RSRP/RSRQ/RSSI/SINR over the window. The raw QMDL keeps every packet. */
 struct lm_acc { int used, pci, cc, n, sinr_count; long earfcn; int64_t t_emit; double rsrp, rsrq, rssi, sinr; };
-static struct lm_acc g_lm[16];
+static struct lm_acc g_lm_by_sim[DIAG_SIM_STATES][16];
+#define g_lm (g_lm_by_sim[g_cur_sim])
 static struct lm_acc *lm_get(int pci, long earfcn, int cc) {
     struct lm_acc *o = NULL;
     for (int i = 0; i < 16; i++) if (g_lm[i].used && g_lm[i].pci == pci && g_lm[i].earfcn == earfcn && g_lm[i].cc == cc) return &g_lm[i];
@@ -1713,23 +2232,13 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
     int neighbors = 0, neighbor_sinr = 0, invalid_sinr = 0;
     for (int c = 0; c < ncells; c++) {
         const uint8_t *cb = sb + 8 + c * 144;
-        uint16_t v0 = rd16(cb + 8);
-        int pci = v0 & 0x1ff, cc = (v0 >> 12) & 7, is_serving = v0 >> 15;
-        uint32_t wr = rd32(cb + 44), wq = rd32(cb + 56), ws = rd32(cb + 68);
-        double rsrp = -180.0 + (wr & 0xfff) / 16.0, rsrp_f = -180.0 + ((wr >> 12) & 0xfff) / 16.0;
-        double rsrq = -30.0 + (wq & 0x3ff) / 16.0, rsrq_f = -30.0 + ((wq >> 20) & 0xfff) / 16.0;
-        double rssi = -110.0 + (ws & 0x7ff) / 16.0;
-        if (pci > 503 || rsrp < -144 || rsrp > -40) continue;
-        double sinr = NA_F, rx_sinr[4] = { NA_F, NA_F, NA_F, NA_F };
-        int rx_mask = cb[0] & 15;
-        for (int rx = 0; rx < 4; rx++) {
-            if (!(rx_mask & (1 << rx))) continue;
-            unsigned raw = (rd32(cb + 104 + 4 * (rx / 2)) >> (10 * (rx % 2))) & 1023;
-            if (raw == 511 || raw == 601 || raw > 650) continue;
-            double reading = raw * 0.1 - 20.0;
-            rx_sinr[rx] = reading;
-            if (reading > sinr) sinr = reading;
-        }
+        struct lte_b193_v66_cell cell;
+        lte_b193_v66_cell(cb, &cell);
+        if (!cell.valid) continue;
+        int pci = cell.pci, cc = cell.cc, is_serving = cell.is_serving, rx_mask = cell.rx_mask;
+        double rsrp = cell.rsrp, rsrp_f = cell.rsrp_filt, rsrq = cell.rsrq, rsrq_f = cell.rsrq_filt;
+        double rssi = cell.rssi;
+        double sinr = cell.sinr.combined;
         if (!is_serving) {
             neighbors++;
             if (sinr != NA_F) neighbor_sinr++;
@@ -1746,11 +2255,11 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
             jb_f(&j, "rsrp", a->rsrp / a->n); jb_f(&j, "rsrp_filt", rsrp_f); jb_f(&j, "rsrq", a->rsrq / a->n); jb_f(&j, "rsrq_filt", rsrq_f); jb_f(&j, "rssi", a->rssi / a->n);
             if (a->sinr_count) jb_f(&j, "sinr", a->sinr / a->sinr_count);
             if (is_serving) {
-                /* B193 v66 per-chain fields, from the same sample and active RX mask. */
+                /* RSRP/RSRQ chain layout is known for Rx0/Rx1 only.
+                    SINR is every chain in this packet's RX mask, same sample as sinr. */
                 static const int rp_bit[] = { 202, 236 }, rq_bit[] = { 384, 404 };
                 static const char *const rp_name[] = { "rsrp_rx0", "rsrp_rx1" };
                 static const char *const rq_name[] = { "rsrq_rx0", "rsrq_rx1" };
-                static const char *const snr_name[] = { "sinr_rx0", "sinr_rx1" };
                 for (int rx = 0; rx < 2; rx++) {
                     if (!(rx_mask & (1 << rx))) continue;
                     double rp = lebits(cb, rp_bit[rx], 12) / 16.0 - 180.0;
@@ -1758,7 +2267,13 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
                     double rq = raw_rq / 16.0 - 30.0;
                     if (rp >= -160 && rp <= -20) jb_f(&j, rp_name[rx], rp);
                     if (raw_rq && rq <= 5) jb_f(&j, rq_name[rx], rq);
-                    jb_f(&j, snr_name[rx], rx_sinr[rx]);
+                }
+                if (cell.sinr.combined > NA_F + 1) jb_f(&j, "sinr_max", cell.sinr.combined);
+                for (int rx = 0; rx < 4; rx++) {
+                    if (!(cell.sinr.valid_mask & (1 << rx))) continue;
+                    char key[16];
+                    snprintf(key, sizeof(key), "sinr_rx%d", rx);
+                    jb_f(&j, key, cell.sinr.rx[rx]);
                 }
             }
             jb_add(&j, ",\"n\":%d,\"subver\":66", a->n);
@@ -1771,7 +2286,10 @@ static void parse_lte_b193_v66(const uint8_t *sb, int sbl, long earfcn, unsigned
             g_lte.t_meas = tm; snprintf(g_lte.src, sizeof(g_lte.src), "B193");
             if (sinr != NA_F) {
                 g_lte.sinr = sinr; g_lte.t_sinr = tm;
+                g_lte.sinr_rx_mask = cell.sinr.valid_mask;
+                for (int rx = 0; rx < 4; rx++) g_lte.sinr_rx[rx] = cell.sinr.rx[rx];
                 snprintf(g_lte.sinr_src, sizeof(g_lte.sinr_src), "B193");
+                snprintf(g_lte.sinr_agg, sizeof(g_lte.sinr_agg), "max_rx");
             }
         }
     }
@@ -1798,6 +2316,7 @@ static void parse_lte_b193(const uint8_t *b, int n) {
             unknown_layout(0xB193, (uint32_t)sv, b, n, "subpkt version");
             continue;
         }
+        int emitted = 0, power_count = 0, quality_count = 0;
         for (int c = 0; c < ncells && c < 8; c++) {
             if (cell0 + (c + 1) * csz > sbl) break;
             const uint8_t *cb = sb + cell0 + c * csz;
@@ -1805,11 +2324,27 @@ static void parse_lte_b193(const uint8_t *b, int n) {
             int pci = v0 & 0x1ff, scell_idx = (v0 >> 9) & 7, is_scell = (v0 >> 12) & 1;
             if (pci > 503) continue;
             const uint8_t *rb = cb + 16;
+            /* The v48/v50 bit offsets are carried over from the v36 replay and are
+                NOT settled: v66 modems (SM8750, run10 QMDL 2026-11-29) never emit
+                these subpacket versions, so the capture pipeline cannot calibrate
+                them by itself and they need a QMDL from an older modem (SD765G
+                class) camped on LTE — tools/b193_calibrate.py prints the version
+                histogram for such a capture. Until then the offsets stay guesswork:
+                the 2026-11-27 Redmi K30 export reported rsrp=+10 dBm together with
+                rsrq=-30 and rssi=-110, the last two being exactly the formula
+                floors, i.e. those bit fields read as zero. That reading is not
+                usable, and without a window check it overwrites the serving cell
+                and the UI shows RSRP=+10. Apply the physical window the v66 path
+                already has, so an unsettled offset cannot publish a value. */
             double rsrp = -180.0 + lebits(rb, 108, 12) * 0.0625 + 40.0;
+            if (rsrp < -144.0 || rsrp > -40.0) continue;
             double rsrq = -30.0 + lebits(rb, 224, 10) * 0.0625;
             double rssi = -110.0 + lebits(rb, 320, 11) * 0.0625;
             double snr0 = lebits(cb + snr_off, 0, 9) * 0.1 - 20.0;
             double snr1 = lebits(cb + snr_off, 9, 9) * 0.1 - 20.0;
+            emitted++;
+            if (rsrp >= -140.0) power_count++;
+            if (rsrq > -30.0 && rsrq <= 5.0) quality_count++;
             struct jb j; jb_init(&j, "lte_meas");
             jb_add(&j, ",\"src\":\"B193\",\"pci\":%d,\"earfcn\":%ld,\"cc\":%d,\"is_scell\":%d", pci, earfcn, scell_idx, is_scell);
             jb_f(&j, "rsrp", rsrp); jb_f(&j, "rsrq", rsrq); jb_f(&j, "rssi", rssi);
@@ -1820,10 +2355,16 @@ static void parse_lte_b193(const uint8_t *b, int n) {
                 serving_update(&g_lte, pci, earfcn, "B193");
                 g_lte.rsrp = rsrp; g_lte.rsrq = rsrq; g_lte.rssi = rssi; g_lte.sinr = snr0;
                 g_lte.t_meas = g_lte.t_sinr = mono_ms();
+                g_lte.sinr_rx_mask = 0;
+                g_lte.sinr_agg[0] = 0;
                 snprintf(g_lte.src, sizeof(g_lte.src), "B193");
                 snprintf(g_lte.sinr_src, sizeof(g_lte.sinr_src), "B193");
             }
         }
+        /* The v66 path reports here through its own counters; v48/v50 used to
+           report nothing, so the diagnostics pane showed received=929 with
+           decoded_blocks=0 and gave no hint that anything was parsed. */
+        neighbor_decoded(0xB193, emitted, power_count, quality_count, 0, 0);
     }
 }
 
@@ -2281,7 +2822,8 @@ static void nr_set_sinr(double v, const char *src, int prio, int pci) {
     snprintf(g_nr.sinr_src, sizeof(g_nr.sinr_src), "%s", src);
 }
 
-static int64_t g_snr_line_t[8];
+static int64_t g_snr_line_t_by_sim[DIAG_SIM_STATES][8];
+#define g_snr_line_t (g_snr_line_t_by_sim[g_cur_sim])
 static int snr_throttle(int idx) {
     int64_t now = mono_ms();
     if (g_snr_line_t[idx] && now - g_snr_line_t[idx] < 1000) return 0;
@@ -2382,7 +2924,8 @@ static void parse_nr_b8d8(const uint8_t *b, int n) {
         int valid, invalid;
         double snr = snr_q10_max(b + 12, 4, 4, &valid, &invalid);
         if (!valid || snr < -23.0 || snr > 40.0) return;
-        static int64_t last[16];
+        static int64_t last_by_sim[DIAG_SIM_STATES][16];
+        int64_t *last = last_by_sim[g_cur_sim];
         int64_t now = mono_ms();
         if (last[carrier] && now - last[carrier] < 500) return;
         last[carrier] = now;
@@ -2448,11 +2991,19 @@ static void parse_nr_b8dd(const uint8_t *b, int n) {
                   v3.1's carrier word has flags above the low byte (e.g. 0x00010000 for CC 0);
                   u64 pass_bytes @32, fail_bytes @40, tb_bytes @48 (= pass+fail), pad @56, retx_bytes @64 */
 struct pdsch_acc { int valid; uint32_t slots, dec, pass, fail, retx; uint64_t pbytes, tb_bytes, padding; };
-static struct pdsch_acc g_pd_prev[8], g_pd_base[8];
-static int64_t g_pd_t;
-static int g_pd_pci = -1;
-static long g_pd_arfcn = -1;
-static uint32_t g_pd_version;
+static struct {
+    struct pdsch_acc prev[8], base[8];
+    int64_t time;
+    int pci;
+    long arfcn;
+    uint32_t version;
+} g_pd_by_sim[DIAG_SIM_STATES];
+#define g_pd_prev (g_pd_by_sim[g_cur_sim].prev)
+#define g_pd_base (g_pd_by_sim[g_cur_sim].base)
+#define g_pd_t (g_pd_by_sim[g_cur_sim].time)
+#define g_pd_pci (g_pd_by_sim[g_cur_sim].pci)
+#define g_pd_arfcn (g_pd_by_sim[g_cur_sim].arfcn)
+#define g_pd_version (g_pd_by_sim[g_cur_sim].version)
 static void parse_nr_b888(const uint8_t *b, int n) {
     if (n < 28) return;
     int rel_min = rd16(b), rel_maj = rd16(b + 2);
@@ -2463,22 +3014,21 @@ static void parse_nr_b888(const uint8_t *b, int n) {
     else if (rel_maj == 3 && rel_min == 1) { hdr = 20; nrec = b[7]; }
     else { unknown_layout(0xB888, ((uint32_t)rel_maj << 16 | (uint32_t)rel_min), b, n, "version"); return; }
     uint32_t version = rd32(b);
+    int nrec_used = nrec;
     if (nrec <= 0 || nrec > 8 || hdr + nrec * 72 != n) {
-        unknown_layout(0xB888, version, b, n, "PDSCH counters length");
-        return;
-    }
-    int64_t now = pkt_now_ms();
-    if (!g_pd_t || now < g_pd_t || now - g_pd_t > 6000 || g_pd_pci != g_nr.pci ||
-        g_pd_arfcn != g_nr.arfcn || g_pd_version != version) {
-        memset(g_pd_prev, 0, sizeof(g_pd_prev));
-        memset(g_pd_base, 0, sizeof(g_pd_base));
-        g_pd_pci = g_nr.pci;
-        g_pd_arfcn = g_nr.arfcn;
-        g_pd_version = version;
-        g_pd_t = now;
+        /* A fixed-capacity table can contain more rows than its active count.
+         * Keep rejecting invalid counts, partial rows and truncated tables. */
+        int derived = n > hdr ? (n - hdr) / 72 : 0;
+        int usable = n > hdr && (n - hdr) % 72 == 0 && derived >= 1 && derived <= 8;
+        if (usable && nrec <= 8 && derived > nrec) {
+            nrec_used = derived;
+        } else {
+            unknown_layout(0xB888, version, b, n, "PDSCH counters length");
+            return;
+        }
     }
     unsigned seen = 0;
-    for (int r = 0; r < nrec; r++) {
+    for (int r = 0; r < nrec_used; r++) {
         const uint8_t *p = b + hdr + r * 72;
         uint32_t cc = version == 0x30001 ? p[0] : rd32(p);
         if (cc > 7 || (seen & (1u << cc))) {
@@ -2492,10 +3042,21 @@ static void parse_nr_b888(const uint8_t *b, int n) {
         }
         seen |= 1u << cc;
     }
+    int64_t now = pkt_now_ms();
+    if (!g_pd_t || now < g_pd_t || now - g_pd_t > 6000 || g_pd_pci != g_nr.pci ||
+        g_pd_arfcn != g_nr.arfcn || g_pd_version != version) {
+        memset(g_pd_prev, 0, sizeof(g_pd_prev));
+        memset(g_pd_base, 0, sizeof(g_pd_base));
+        g_pd_pci = g_nr.pci;
+        g_pd_arfcn = g_nr.arfcn;
+        g_pd_version = version;
+        g_pd_t = now;
+    }
+    if (nrec_used != nrec) layout_variant(0xB888, version, n, nrec_used);
     for (int cc = 0; cc < 8; cc++) {
         if (!(seen & (1u << cc))) g_pd_prev[cc].valid = g_pd_base[cc].valid = 0;
     }
-    for (int r = 0; r < nrec; r++) {
+    for (int r = 0; r < nrec_used; r++) {
         const uint8_t *p = b + hdr + r * 72;
         uint32_t cc = version == 0x30001 ? p[0] : rd32(p);
         struct pdsch_acc a = { 1, rd32(p + 4), rd32(p + 8), rd32(p + 12), rd32(p + 16), rd32(p + 20),
@@ -2558,7 +3119,8 @@ struct lte_schedule_window {
     int pci, channel, version;
     struct lte_schedule_carrier carrier[8];
 };
-static struct lte_schedule_window g_lte_schedule[LTE_SCHEDULE_KINDS];
+static struct lte_schedule_window g_lte_schedule_by_sim[DIAG_SIM_STATES][LTE_SCHEDULE_KINDS];
+#define g_lte_schedule (g_lte_schedule_by_sim[g_cur_sim])
 
 static void lte_schedule_emit(struct lte_schedule_window *window, enum lte_schedule_kind kind, int64_t now) {
     static const char *const types[] = {
@@ -2615,6 +3177,302 @@ static void lte_schedule_emit(struct lte_schedule_window *window, enum lte_sched
     }
     jb_add(&j, "]");
     if (!first) jb_emit(&j);
+}
+
+/* --- 0xB126 LTE PDSCH demapper config and 0xB184 LTE CA metrics ---
+   Per-version bit positions are protocol facts cross-checked against the
+   table published by qcom-band-menu (GPL-3.0). The tables, decoders and
+   emitters below were written from those facts; no GPL code was copied.
+   Payload-relative positions are in bits; field positions marked "rec" are
+   relative to the start of one record. */
+
+struct lte_b126_layout {
+    uint8_t ver;
+    int carrier_at, carrier_bits;   /* carrier slot; absent: slot 0 */
+    int count_at, count_bits;       /* record count; absent: 1 */
+    int rec_start, rec_bits;        /* payload bits before the first record / record size */
+    int rnti_at, rnti_bits, tx_at, tx_bits, rx_at, rx_bits;   /* rec */
+    int rank_at, rank_bits, scheme_at, scheme_bits;           /* rec */
+};
+
+static const struct lte_b126_layout k_lte_b126_layouts[] = {
+    {   1, 0, 0, 0, 0, 0, 416, 48, 4, 56, 2, 58, 1, 62, 2, 59, 3 },
+    {   2, 0, 0, 0, 0, 0, 448, 48, 4, 56, 2, 58, 1, 62, 2, 59, 3 },
+    {  22, 0, 0, 0, 0, 0, 416, 48, 4, 56, 2, 58, 1, 62, 2, 59, 3 },
+    {  23, 0, 0, 0, 0, 0, 416, 48, 4, 56, 2, 58, 1, 62, 2, 328, 4 },
+    { 103, 0, 0, 0, 0, 0, 448, 48, 4, 56, 2, 58, 2, 62, 2, 328, 4 },
+    { 122, 0, 0, 0, 0, 0, 480, 48, 4, 54, 2, 56, 2, 60, 2, 326, 4 },
+    { 123, 0, 0, 0, 0, 0, 480, 48, 4, 54, 2, 56, 2, 60, 2, 326, 4 },
+    { 124, 0, 0, 0, 0, 0, 480, 48, 4, 54, 2, 56, 2, 60, 2, 326, 4 },
+    { 144, 8, 4, 12, 8, 64, 448, 23, 4, 27, 2, 29, 2, 50, 2, 60, 4 },
+    { 161, 8, 4, 12, 8, 64, 416, 23, 4, 27, 2, 29, 2, 50, 2, 60, 4 },
+    { 162, 8, 4, 12, 8, 64, 352, 14, 4, 18, 2, 20, 2, 32, 2, 42, 4 },
+    { 163, 8, 4, 12, 8, 64, 384, 14, 4, 18, 2, 20, 2, 32, 2, 42, 4 },
+    { 164, 8, 4, 12, 8, 64, 416, 347, 4, 14, 2, 16, 2, 32, 2, 41, 4 },
+    { 165, 8, 4, 12, 8, 64, 448, 347, 4, 14, 2, 16, 2, 32, 2, 41, 4 },
+};
+
+/* Antenna codes as reported by the demapper: 0 = unknown for TX. */
+static const int k_lte_tx_antennas[4] = { 1, 2, 4, 0 };
+static const int k_lte_rx_antennas[4] = { 1, 2, 3, 4 };
+
+struct lte_b126_sample { int carrier, rnti, tx_code, rx_code, rank, scheme; };
+
+static int lte_b126_decode(const uint8_t *b, int n, struct lte_b126_sample *out, int max,
+                           uint8_t *ver_out) {
+    if (n < 1) return -1;
+    const struct lte_b126_layout *l = NULL;
+    for (size_t i = 0; i < sizeof(k_lte_b126_layouts) / sizeof(k_lte_b126_layouts[0]); i++)
+        if (k_lte_b126_layouts[i].ver == b[0]) { l = &k_lte_b126_layouts[i]; break; }
+    if (!l) return -1;
+    *ver_out = l->ver;
+    if ((l->carrier_bits && l->carrier_at + l->carrier_bits > n * 8) ||
+        (l->count_bits && l->count_at + l->count_bits > n * 8)) return -1;
+    int carrier = l->carrier_bits ? (int)lebits(b, l->carrier_at, l->carrier_bits) : 0;
+    int count = l->count_bits ? (int)lebits(b, l->count_at, l->count_bits) : 1;
+    int size = l->rec_bits / 8, pos = l->rec_start / 8;
+    if (count <= 0 || size <= 0 || pos + size > n) return 0;
+    int done = 0;
+    for (int r = 0; r < count && done < max && pos + size <= n; r++, pos += size) {
+        const uint8_t *rec = b + pos;
+        struct lte_b126_sample *s = &out[done++];
+        s->carrier = carrier;
+        s->rnti = (int)lebits(rec, l->rnti_at, l->rnti_bits);
+        s->tx_code = (int)lebits(rec, l->tx_at, l->tx_bits);
+        s->rx_code = (int)lebits(rec, l->rx_at, l->rx_bits);
+        s->rank = (int)lebits(rec, l->rank_at, l->rank_bits);
+        s->scheme = (int)lebits(rec, l->scheme_at, l->scheme_bits);
+    }
+    return done;
+}
+
+struct lte_b184_layout {
+    uint8_t ver;
+    int count_at, count_bits;               /* payload: SCell count */
+    int sc_start, sc_bits, pcell_at;        /* payload bits */
+    int state_add;                          /* legacy 0/1 enum -> modern 1/2 */
+    int p_earfcn_at, p_earfcn_bits, p_pci_at, p_pci_bits;
+    int p_band_at, p_band_bits, p_bw_at, p_bw_bits;
+    int s_earfcn_at, s_earfcn_bits, s_pci_at, s_pci_bits;
+    int s_band_at, s_band_bits, s_bw_at, s_bw_bits;
+    int s_state_at, s_state_bits, s_slot_at, s_slot_bits;
+};
+
+static const struct lte_b184_layout k_lte_b184_layouts[] = {
+    {  1, 16, 8,  128,  64,  64, 1,
+       0, 32, 32, 16, 48, 8,  0, 0,
+       0, 32, 32, 16, 48, 8,  0, 0, 56, 8,  0, 0 },
+    { 24, 16, 8,  160,  96,  64, 1,
+       0, 32, 32, 16, 48, 8, 56, 8,
+       0, 32, 32, 16, 48, 8, 56, 8, 64, 8,  0, 0 },
+    { 25, 16, 8,  160,  96,  64, 0,
+       0, 32, 32, 16, 48, 8, 56, 8,
+       0, 32, 32, 16, 48, 8, 56, 8, 64, 8,  0, 0 },
+    { 40, 16, 8,  160,  96,  64, 0,
+       0, 32, 32, 16, 48, 8, 56, 8,
+       0, 32, 32, 16, 48, 8, 56, 8, 64, 8, 88, 8 },
+    { 48, 16, 8,  160,  96,  64, 0,
+       0, 32, 32, 16, 48, 8, 56, 8,
+       0, 32, 32, 16, 48, 8, 56, 8, 64, 8, 88, 8 },
+    { 49, 16, 8,  160,  96,  64, 0,
+       0, 32, 32, 16, 48, 8, 56, 8,
+       0, 32, 32, 16, 48, 8, 56, 8, 64, 8, 88, 8 },
+    { 50, 16, 8, 2624, 672,  64, 0,
+       0, 32, 32, 16, 48, 8, 56, 8,
+       0, 32, 32, 16, 48, 8, 56, 8, 64, 8, 88, 8 },
+    { 51, 16, 8, 2624, 672,  64, 0,
+       0, 32, 32, 16, 48, 8, 56, 8,
+       0, 32, 32, 16, 48, 8, 56, 8, 64, 8, 88, 8 },
+};
+
+/* Normalized downlink carrier state: 0 absent, 1 deactivated, 2 activated. */
+struct lte_ca_cell { int slot; long earfcn; int pci, band, bw_raw, state; };
+
+static int lte_b184_decode(const uint8_t *b, int n, struct lte_ca_cell *out, int max,
+                           uint8_t *ver_out) {
+    if (n < 2) return -1;
+    const struct lte_b184_layout *l = NULL;
+    for (size_t i = 0; i < sizeof(k_lte_b184_layouts) / sizeof(k_lte_b184_layouts[0]); i++)
+        if (k_lte_b184_layouts[i].ver == b[0]) { l = &k_lte_b184_layouts[i]; break; }
+    if (!l) return -1;
+    *ver_out = l->ver;
+    int sc_bytes = l->sc_bits / 8;
+    if (l->count_at + l->count_bits > n * 8) return -1;
+    int count = (int)lebits(b, l->count_at, l->count_bits);
+    if (count < 0 || count > 32 || sc_bytes <= 0) return -1;
+    int pc = l->pcell_at / 8;
+    if (pc + 8 > n || max < 1) return -1;
+    const uint8_t *p = b + pc;
+    int done = 0;
+    out[done].slot = 0;
+    out[done].earfcn = l->p_earfcn_bits ? (long)lebits(p, l->p_earfcn_at, l->p_earfcn_bits) : -1;
+    out[done].pci = l->p_pci_bits ? (int)lebits(p, l->p_pci_at, l->p_pci_bits) : -1;
+    out[done].band = l->p_band_bits ? (int)lebits(p, l->p_band_at, l->p_band_bits) : -1;
+    out[done].bw_raw = l->p_bw_bits ? (int)lebits(p, l->p_bw_at, l->p_bw_bits) : -1;
+    out[done].state = 2;                    /* the PCell is active while listed */
+    done++;
+    int start = l->sc_start / 8;
+    if (start + count * sc_bytes > n) return -1;
+    for (int i = 0; i < count && done < max; i++) {
+        const uint8_t *c = b + start + i * sc_bytes;
+        /* Some versions name the SCell's own carrier slot: during a swap a
+           lone SCell can be listed first with slot 2. */
+        int slot = l->s_slot_bits ? (int)lebits(c, l->s_slot_at, l->s_slot_bits) : i + 1;
+        if (slot < 1 || slot >= 8) slot = i + 1;
+        if (slot >= 8) continue;
+        int duplicate = 0;
+        for (int k = 0; k < done; k++) if (out[k].slot == slot) duplicate = 1;
+        if (duplicate) { slot = i + 1; if (slot >= 8) continue; }
+        struct lte_ca_cell *e = &out[done++];
+        e->slot = slot;
+        e->earfcn = l->s_earfcn_bits ? (long)lebits(c, l->s_earfcn_at, l->s_earfcn_bits) : -1;
+        e->pci = l->s_pci_bits ? (int)lebits(c, l->s_pci_at, l->s_pci_bits) : -1;
+        e->band = l->s_band_bits ? (int)lebits(c, l->s_band_at, l->s_band_bits) : -1;
+        e->bw_raw = l->s_bw_bits ? (int)lebits(c, l->s_bw_at, l->s_bw_bits) : -1;
+        int st = l->s_state_bits ? (int)lebits(c, l->s_state_at, l->s_state_bits) + l->state_add : -1;
+        e->state = (st >= 0 && st <= 2) ? st : -1;
+    }
+    return done;
+}
+
+/* 0xB184 bandwidth reuses lte_bw_mhz: an RB count or a 0-5 index. */
+
+/* Rank / antenna window: one second per report, like the scheduling windows. */
+struct lte_rank_acc {
+    unsigned n, rank_sum, rank_hist[4], scheme_hist[16];
+    int tx, rx;
+};
+
+struct lte_rank_window {
+    int64_t start, last;
+    int version, pci, channel;
+    struct lte_rank_acc cc[8];
+};
+
+static struct lte_rank_window g_lte_rank_by_sim[DIAG_SIM_STATES];
+#define g_lte_rank (g_lte_rank_by_sim[g_cur_sim])
+
+static void lte_rank_emit(struct lte_rank_window *w, int64_t now) {
+    struct jb j;
+    jb_init(&j, "lte_rank");
+    jb_add(&j, ",\"rat\":\"LTE\",\"src\":\"B126\",\"ver\":%d,\"dt_ms\":%lld",
+           w->version, (long long)(now - w->start));
+    if (w->pci >= 0 && w->channel >= 0) {
+        jb_i(&j, "pci", w->pci);
+        jb_i(&j, "earfcn", w->channel);
+    }
+    jb_add(&j, ",\"cc\":[");
+    int first = 1;
+    for (int cc = 0; cc < 8; cc++) {
+        const struct lte_rank_acc *a = &w->cc[cc];
+        if (!a->n) continue;
+        jb_add(&j, "%s{\"cc\":%d,\"n\":%u", first ? "" : ",", cc, a->n);
+        first = 0;
+        /* Rank 0 means "not reported"; it is counted in the histogram only. */
+        unsigned reported = a->rank_hist[1] + a->rank_hist[2] + a->rank_hist[3];
+        if (reported) jb_f(&j, "rank_avg", (double)a->rank_sum / reported);
+        jb_add(&j, ",\"rank_hist\":[%u,%u,%u,%u]", a->rank_hist[0], a->rank_hist[1],
+               a->rank_hist[2], a->rank_hist[3]);
+        int mode = 0;
+        for (int i = 1; i < 16; i++) if (a->scheme_hist[i] > a->scheme_hist[mode]) mode = i;
+        if (a->scheme_hist[mode]) jb_i(&j, "scheme", mode);
+        if (a->tx) jb_i(&j, "tx", a->tx);
+        if (a->rx) jb_i(&j, "rx", a->rx);
+        jb_add(&j, "}");
+    }
+    jb_add(&j, "]");
+    if (!first) jb_emit(&j);
+}
+
+static void parse_lte_b126(const uint8_t *b, int n) {
+    struct lte_b126_sample samples[8];
+    uint8_t version = 0;
+    int count = lte_b126_decode(b, n, samples, 8, &version);
+    if (count < 0) { unknown_layout(0xB126, n ? b[0] : 0, b, n, "LTE demapper version"); return; }
+    layout_seen(0xB126, version, b, n);
+    if (!count) return;
+    int64_t now = pkt_now_ms();
+    struct lte_rank_window *w = &g_lte_rank;
+    int reset = !w->start || now < w->last || now - w->last > 6000 ||
+        w->version != version || w->pci != g_lte.pci || w->channel != g_lte.arfcn;
+    if (reset || now - w->start >= 1000) {
+        if (!reset) lte_rank_emit(w, now);
+        memset(w, 0, sizeof(*w));
+        w->start = now;
+        w->version = version;
+        w->pci = g_lte.pci;
+        w->channel = g_lte.arfcn;
+    }
+    w->last = now;
+    for (int i = 0; i < count; i++) {
+        const struct lte_b126_sample *s = &samples[i];
+        if (s->rnti > 1) continue;              /* C-RNTI and SPS C-RNTI only */
+        struct lte_rank_acc *a = &w->cc[s->carrier & 7];
+        a->n++;
+        if (s->rank > 0 && s->rank < 4) {
+            a->rank_sum += (unsigned)s->rank;
+        }
+        a->rank_hist[s->rank & 3]++;
+        if (s->scheme < 16) a->scheme_hist[s->scheme]++;
+        if (s->tx_code < 4 && k_lte_tx_antennas[s->tx_code])
+            a->tx = k_lte_tx_antennas[s->tx_code];
+        if (s->rx_code < 4) a->rx = k_lte_rx_antennas[s->rx_code];
+    }
+}
+
+static struct { unsigned long long sig; int have_sig; int64_t emit_ms; } g_lte_ca_by_sim[DIAG_SIM_STATES];
+#define g_lte_ca_sig (g_lte_ca_by_sim[g_cur_sim].sig)
+#define g_lte_ca_have_sig (g_lte_ca_by_sim[g_cur_sim].have_sig)
+#define g_lte_ca_emit_ms (g_lte_ca_by_sim[g_cur_sim].emit_ms)
+
+/* 0xB184 can be sent every slot: emit on any change, otherwise once a second. */
+static void parse_lte_b184(const uint8_t *b, int n) {
+    struct lte_ca_cell cells[33];
+    uint8_t version = 0;
+    int count = lte_b184_decode(b, n, cells, 33, &version);
+    if (count < 0) { unknown_layout(0xB184, n ? b[0] : 0, b, n, "LTE CA metrics version"); return; }
+    layout_seen(0xB184, version, b, n);
+    if (!count) return;
+    unsigned long long sig = 1469598103934665603ULL;
+    for (int i = 0; i < count; i++) {
+        const struct lte_ca_cell *c = &cells[i];
+        unsigned long long v = (unsigned long long)(c->slot & 7) |
+            ((unsigned long long)(c->earfcn < 0 ? 0xffffffffu : (unsigned)c->earfcn) << 3) ^
+            ((unsigned long long)(c->pci + 1) << 35) ^
+            ((unsigned long long)(c->band + 1) << 45) ^
+            ((unsigned long long)(c->bw_raw + 1) << 54) ^
+            ((unsigned long long)(c->state + 1) << 60);
+        sig ^= v;
+        sig *= 1099511628211ULL;
+    }
+    int64_t now = pkt_now_ms();
+    if (g_lte_ca_have_sig && sig == g_lte_ca_sig &&
+        now >= g_lte_ca_emit_ms && now - g_lte_ca_emit_ms < 1000) return;
+    g_lte_ca_sig = sig;
+    g_lte_ca_have_sig = 1;
+    g_lte_ca_emit_ms = now;
+    struct jb j;
+    jb_init(&j, "lte_ca");
+    /* The PCell (always cells[0]) also names the serving cell so consumers can
+       drop a list captured before the last handover. */
+    jb_add(&j, ",\"rat\":\"LTE\",\"src\":\"B184\",\"ver\":%d", version);
+    if (cells[0].pci >= 0) jb_i(&j, "pci", cells[0].pci);
+    if (cells[0].earfcn >= 0) jb_i(&j, "earfcn", cells[0].earfcn);
+    jb_add(&j, ",\"cells\":[");
+    for (int i = 0; i < count; i++) {
+        const struct lte_ca_cell *c = &cells[i];
+        jb_add(&j, "%s{\"slot\":%d,\"role\":\"%s\"", i ? "," : "", c->slot,
+               c->slot ? "scell" : "pcell");
+        if (c->earfcn >= 0) jb_i(&j, "earfcn", c->earfcn);
+        if (c->pci >= 0) jb_i(&j, "pci", c->pci);
+        if (c->band > 0) jb_i(&j, "band", c->band);
+        double bw = lte_bw_mhz(c->bw_raw);
+        if (bw > 0) jb_f(&j, "bw_mhz", bw);
+        if (c->state >= 0) jb_i(&j, "state", c->state);
+        jb_add(&j, "}");
+    }
+    jb_add(&j, "]");
+    jb_emit(&j);
 }
 
 static struct lte_schedule_carrier *lte_schedule_window(enum lte_schedule_kind kind, int version) {
@@ -2751,16 +3609,14 @@ static void parse_lte_csf(uint16_t code, const uint8_t *b, int n) {
     if (lebits(b, 8, 4) > 9 || g_lte.pci < 0 || g_lte.arfcn < 0 ||
         !g_lte.t_seen || mono_ms() - g_lte.t_seen > 3000) return;
     int cc = lebits(b, cc_bit, 4), cqi = lebits(b, cqi_bit, 4);
-    static int64_t last[2][16];
-    static int last_pci = -1;
-    static long last_arfcn = -1;
-    if (last_pci != g_lte.pci || last_arfcn != g_lte.arfcn) {
-        memset(last, 0, sizeof(last));
-        last_pci = g_lte.pci;
-        last_arfcn = g_lte.arfcn;
+    static struct { int64_t last[2][16]; int pci; long arfcn; } history[DIAG_SIM_STATES];
+    if (history[g_cur_sim].pci != g_lte.pci || history[g_cur_sim].arfcn != g_lte.arfcn) {
+        memset(history[g_cur_sim].last, 0, sizeof(history[g_cur_sim].last));
+        history[g_cur_sim].pci = g_lte.pci;
+        history[g_cur_sim].arfcn = g_lte.arfcn;
     }
     int64_t now = mono_ms();
-    int64_t *last_report = &last[code == 0xB14E][cc];
+    int64_t *last_report = &history[g_cur_sim].last[code == 0xB14E][cc];
     if (*last_report && now - *last_report < 500) return;
     *last_report = now;
     struct jb j; jb_init(&j, "lte_csf");
@@ -2929,7 +3785,8 @@ struct layer_snapshot {
     uint64_t bytes[LAYER_MAX_RECORDS];
     uint16_t bearer[LAYER_MAX_RECORDS];
 };
-static struct layer_snapshot g_nr_layer[sizeof(NR_LAYER_LAYOUTS) / sizeof(NR_LAYER_LAYOUTS[0])];
+static struct layer_snapshot g_nr_layer_by_sim[DIAG_SIM_STATES][sizeof(NR_LAYER_LAYOUTS) / sizeof(NR_LAYER_LAYOUTS[0])];
+#define g_nr_layer (g_nr_layer_by_sim[g_cur_sim])
 
 static void layer_rate(struct layer_snapshot *previous, const struct layer_snapshot *next,
                        const char *rat, const char *layer, const char *direction, uint16_t code) {
@@ -3003,7 +3860,8 @@ static const struct {
     { 0xB0B4,  1, 13, 8, 0xff, 253, 25, 4, 197,  3, 0, "PDCP", "UL" },
     { 0xB0B4,  1, 13, 8, 0xff, 293, 25, 8, 197, 26, 0, "PDCP", "UL" },
 };
-static struct layer_snapshot g_lte_layer[sizeof(LTE_LAYER_LAYOUTS) / sizeof(LTE_LAYER_LAYOUTS[0])];
+static struct layer_snapshot g_lte_layer_by_sim[DIAG_SIM_STATES][sizeof(LTE_LAYER_LAYOUTS) / sizeof(LTE_LAYER_LAYOUTS[0])];
+#define g_lte_layer (g_lte_layer_by_sim[g_cur_sim])
 
 static void parse_lte_layer_stats(uint16_t code, const uint8_t *b, int n) {
     if (n < 6) return;
@@ -3139,13 +3997,16 @@ static int lte_mac_legacy_bytes(uint16_t code, const uint8_t *b, int n, uint64_t
 }
 
 static void emit_lte_mac_control(const struct lte_mac_control *control, int64_t now) {
-    static int pci = -1;
-    static long earfcn = -1;
-    static int64_t last[2];
+    static struct { int pci; long earfcn; int64_t last[2]; } history[DIAG_SIM_STATES];
+    int pci = history[g_cur_sim].pci;
+    long earfcn = history[g_cur_sim].earfcn;
+    int64_t *last = history[g_cur_sim].last;
     if (g_lte.pci < 0 || g_lte.arfcn < 0) return;
     if (g_lte.pci != pci || g_lte.arfcn != earfcn) {
         pci = g_lte.pci;
         earfcn = g_lte.arfcn;
+        history[g_cur_sim].pci = pci;
+        history[g_cur_sim].earfcn = earfcn;
         last[0] = last[1] = 0;
     }
     for (int kind = 0; kind < 2; kind++) {
@@ -3177,12 +4038,14 @@ static void parse_lte_mac_tb(uint16_t code, const uint8_t *b, int n) {
         return;
     }
 
-    static struct {
+    struct lte_mac_window {
         int64_t start, last;
         uint64_t bytes;
         int version, pci;
         long earfcn;
-    } windows[2];
+    };
+    static struct lte_mac_window windows_by_sim[DIAG_SIM_STATES][2];
+    struct lte_mac_window *windows = windows_by_sim[g_cur_sim];
     int64_t now = pkt_now_ms();
     if (control.phr >= 0 || control.bsr_mask) emit_lte_mac_control(&control, now);
     if (!windows[ul].start || now < windows[ul].last || now - windows[ul].last > 6000 ||
@@ -3220,61 +4083,32 @@ static void parse_lte_mac_tb(uint16_t code, const uint8_t *b, int n) {
 
 static int pos_fits(int off, int bits, int nbytes) { return off + bits <= nbytes * 8; }
 
-/* --- 0xB8A7 NR5G ML1 CSF report (RI, CRI, CQI, carrier ID; v3.5 matched run3/run4 samples) --- */
-struct b8a7_l { uint32_t ver; int rc_off, rec_start, reps_at, rep_bytes; };
-static const struct b8a7_l B8A7_L[] = {
-    { 0x20000, 120, 16, 8, 40 }, { 0x20001, 120, 16, 8, 60 }, { 0x20002, 120, 16, 12, 60 }, { 0x20003, 120, 16, 12, 60 },
-    { 0x30000, 56, 8, 8, 60 }, { 0x30001, 56, 8, 12, 0 }, { 0x30002, 56, 8, 12, 0 }, { 0x30003, 56, 8, 12, 0 },
-    { 0x30004, 56, 8, 12, 60 }, { 0x30005, 56, 8, 16, 60 }, { 0x30006, 56, 8, 16, 60 }, { 0x30007, 56, 8, 16, 60 },
-};
-static int64_t g_csf_t; static int g_csf_n, g_csf_cqi_sum, g_csf_cqi_min = 99, g_csf_cqi_max = -1, g_csf_rank[5], g_csf_cc, g_csf_reports, g_csf_skipped;
+/* --- 0xB8A7 NR5G ML1 CSF report (RI, CRI, CQI, carrier ID; v3.5 matched run3/run4 samples) ---
+   The versioned walk lives in nr_csf_window.h and keeps one CQI/Rank window per carrier. */
+static struct nr_csf_window g_csf_by_sim[DIAG_SIM_STATES];
+#define g_csf (g_csf_by_sim[g_cur_sim])
 static void parse_nr_b8a7(const uint8_t *b, int n) {
-    if (n < 4) return;
-    int rel_min = rd16(b), rel_maj = rd16(b + 2);
-    uint32_t ver = ((uint32_t)rel_maj << 16 | (uint32_t)rel_min);
-    layout_seen(0xB8A7, ver, b, n);
-    const struct b8a7_l *L = NULL;
-    for (size_t i = 0; i < sizeof(B8A7_L) / sizeof(B8A7_L[0]); i++) if (B8A7_L[i].ver == ver) L = &B8A7_L[i];
-    if (!L) { unknown_layout(0xB8A7, ver, b, n, "version"); return; }
-    if (!pos_fits(L->rc_off, 8, n)) return;
-    int recs = (int)lebits(b, L->rc_off, 8), pos = L->rec_start;
-    if (L->rep_bytes) {           /* walk everything first: the packet must be consumed exactly */
-        int p = pos;
-        for (int r = 0; r < recs; r++) {
-            if (p + L->reps_at > n) return;
-            uint32_t k = rd32(b + p + 4); p += L->reps_at;
-            if (k > (uint32_t)((n - p) / L->rep_bytes)) return;
-            p += (int)k * L->rep_bytes;
-        }
-        if (p != n) { unknown_layout(0xB8A7, ver, b, n, "length"); return; }
-    } else if (recs > 1) recs = 1; /* variable-size reports (3.1-3.3): first report only */
-    for (int r = 0; r < recs; r++) {
-        if (pos + L->reps_at > n) return;
-        uint32_t k = rd32(b + pos + 4); pos += L->reps_at;
-        if (!L->rep_bytes && k > 1) k = 1;
-        for (uint32_t i = 0; i < k; i++, pos += L->rep_bytes) {
-            if (pos + 10 > n) return;
-            const uint8_t *rp = b + pos;
-            g_csf_reports++;
-            if (lebits(rp, 16, 8) & 32) { g_csf_skipped++; continue; }   /* L1-RSRP-only report: no RI/CQI */
-            int cc = (int)lebits(rp, 4, 4), ri = (int)lebits(rp, 67, 2), cqi = (int)lebits(rp, 69, 4);
-            if (cqi == 0 || cc > 7) continue;
-            g_csf_n++; g_csf_cqi_sum += cqi; if (cqi < g_csf_cqi_min) g_csf_cqi_min = cqi; if (cqi > g_csf_cqi_max) g_csf_cqi_max = cqi;
-            g_csf_rank[ri + 1]++; g_csf_cc = cc;
-        }
-    }
+    struct nr_csf_packet info;
+    int rc = nr_csf_feed(&g_csf, b, n, &info);
+    if (rc == NR_CSF_SHORT) return;
+    if (rc == NR_CSF_VERSION) { unknown_layout(0xB8A7, info.ver, b, n, "version"); return; }
+    layout_seen(0xB8A7, info.ver, b, n);
+    if (rc == NR_CSF_LENGTH) { unknown_layout(0xB8A7, info.ver, b, n, "length"); return; }
+    if (rc != NR_CSF_OK) return;
     int64_t now = mono_ms();
-    if (!g_csf_t) g_csf_t = now;
-    if (now - g_csf_t < 1000 || !g_csf_n) return;
-    int rk = 1; for (int i = 2; i <= 4; i++) if (g_csf_rank[i] > g_csf_rank[rk]) rk = i;
-    struct jb j; jb_init(&j, "nr_csf");
-    jb_add(&j, ",\"src\":\"B8A7\",\"ver\":\"%d.%d\",\"tentative\":%d,\"cc\":%d,\"n\":%d,\"rank\":%d,\"cqi_min\":%d,\"cqi_max\":%d",
-           rel_maj, rel_min, (ver == 0x30005) ? 0 : 1, g_csf_cc, g_csf_n, rk, g_csf_cqi_min, g_csf_cqi_max);
-    jb_f(&j, "cqi_avg", (double)g_csf_cqi_sum / g_csf_n);
-    jb_add(&j, ",\"rank_hist\":[%d,%d,%d,%d],\"reports\":%d,\"rsrp_only\":%d", g_csf_rank[1], g_csf_rank[2], g_csf_rank[3], g_csf_rank[4],
-           g_csf_reports, g_csf_skipped);
-    jb_emit(&j);
-    g_csf_t = now; g_csf_n = g_csf_cqi_sum = g_csf_reports = g_csf_skipped = 0; g_csf_cqi_min = 99; g_csf_cqi_max = -1; memset(g_csf_rank, 0, sizeof(g_csf_rank));
+    if (!nr_csf_due(&g_csf, now)) return;
+    struct nr_csf_result out[NR_CSF_CCS];
+    int count = nr_csf_flush(&g_csf, out, NR_CSF_CCS, now);
+    for (int i = 0; i < count; i++) {
+        const struct nr_csf_result *r = &out[i];
+        struct jb j; jb_init(&j, "nr_csf");
+        jb_add(&j, ",\"src\":\"B8A7\",\"ver\":\"%d.%d\",\"tentative\":%d,\"cc\":%d,\"n\":%d,\"rank\":%d,\"cqi_min\":%d,\"cqi_max\":%d",
+               info.rel_maj, info.rel_min, (info.ver == 0x30005) ? 0 : 1, r->cc, r->n, r->rank, r->cqi_min, r->cqi_max);
+        jb_f(&j, "cqi_avg", r->cqi_avg);
+        jb_add(&j, ",\"rank_hist\":[%d,%d,%d,%d],\"reports\":%d,\"rsrp_only\":%d",
+               r->rank_hist[0], r->rank_hist[1], r->rank_hist[2], r->rank_hist[3], r->reports, r->rsrp_only);
+        jb_emit(&j);
+    }
 }
 
 /* --- 0xB825 NR5G RRC Configuration Info: serving cell list (QBM table 3.0-3.10; run3/run4 v3.8 hex matches) --- */
@@ -3286,8 +4120,10 @@ static const struct b825_l B825_L[] = {
     { 0x30008, 72, 536, 544, 552, 26, 1, 1 }, { 0x30009, 72, 536, 544, 552, 26, 1, 1 }, { 0x3000a, 72, 536, 544, 552, 29, 1, 1 },
 };
 enum { B825_MAX_CELLS = 16, B825_KEY_BYTES = 128 + B825_MAX_CELLS * 128 };
-static char g_b825_last[B825_KEY_BYTES];
-static int64_t g_b825_emitted;
+static char g_b825_last_by_sim[DIAG_SIM_STATES][B825_KEY_BYTES];
+static int64_t g_b825_emitted_by_sim[DIAG_SIM_STATES];
+#define g_b825_last (g_b825_last_by_sim[g_cur_sim])
+#define g_b825_emitted (g_b825_emitted_by_sim[g_cur_sim])
 static void parse_nr_b825(const uint8_t *b, int n) {
     if (n < 4) return;
     int rel_min = rd16(b), rel_maj = rd16(b + 2);
@@ -3347,12 +4183,29 @@ static void parse_nr_b9a7(const uint8_t *b, int n) {
         return;
     }
     int count = b[count_at];
+    int count_used = count;
     if (count > MAX_CC || n != HEADER + count * STRIDE) {
-        unknown_layout(NR_CA_STATE_CODE, ver, b, n, "count/length");
-        return;
+        /* Only infer additional complete rows for an in-range active count.
+         * A shorter table remains truncation even if the count is oversized. */
+        int derived = n > HEADER ? (n - HEADER) / STRIDE : 0;
+        int usable = n > HEADER && (n - HEADER) % STRIDE == 0 && derived >= 1 && derived <= MAX_CC;
+        if (usable && count <= MAX_CC && derived > count) {
+            /* Fixed-capacity firmware (e.g. SM8750 v3.2 240B = 9 slots) pads
+             * unused trailing slots with all-zero bytes while keeping b[count_at]
+             * as the active carrier count. Only promote count_used when a
+             * trailing slot actually carries non-zero carrier data. */
+            int tail_all_zero = 1;
+            for (int off = HEADER + count * STRIDE; off < n; off++) {
+                if (b[off] != 0) { tail_all_zero = 0; break; }
+            }
+            if (!tail_all_zero) count_used = derived;
+        } else {
+            unknown_layout(NR_CA_STATE_CODE, ver, b, n, "count/length");
+            return;
+        }
     }
     uint32_t seen = 0;
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < count_used; i++) {
         const uint8_t *c = b + HEADER + i * STRIDE;
         unsigned cc = c[0], dl = rd16(c + 4), ul = rd16(c + 16);
         unsigned pci = rd16(c + 2);
@@ -3369,11 +4222,12 @@ static void parse_nr_b9a7(const uint8_t *b, int n) {
         }
         seen |= 1U << cc;
     }
+    if (count_used != count) layout_variant(NR_CA_STATE_CODE, ver, n, count_used);
     layout_seen(NR_CA_STATE_CODE, ver, b, n);
     struct jb j; jb_init(&j, "nr_ca_state");
     jb_add(&j, ",\"rat\":\"NR\",\"src\":\"B9A7\",\"ver\":\"%u.%u\",\"tentative\":0,\"cc\":[",
            ver >> 16, ver & 0xffff);
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < count_used; i++) {
         const uint8_t *c = b + HEADER + i * STRIDE;
         jb_add(&j, "%s{\"cc\":%u,\"pci\":%u,\"ssb_arfcn\":%lu,\"band\":%u,\"dl\":%u,\"ul\":%u}",
                i ? "," : "", (unsigned)c[0], (unsigned)rd16(c + 2), (unsigned long)rd32(c + 8),
@@ -3404,12 +4258,21 @@ static const struct b887_l B887_L[] = {
 };
 struct dl_acc { int used, pci, bw, scs, bt; long arfcn; uint32_t tb, fail, mcs_n, mcs_sum, mcs_max, rb_sum, lay_sum, newtx;
                 uint64_t pass_bytes, all_bytes; uint32_t mcs_hist[32], mod[5], rx[4], m64, m256, mchk; };
-static struct dl_acc g_dl[8];
-static int64_t g_dl_t, g_dl_last;
-static int g_dl_pci = -1;
-static long g_dl_arfcn = -1;
-static uint32_t g_dl_ver;
-static int g_dl_bad, g_dl_other_rnti;
+static struct {
+    struct dl_acc cc[8];
+    int64_t time, last;
+    int pci, bad, other_rnti;
+    long arfcn;
+    uint32_t version;
+} g_dl_by_sim[DIAG_SIM_STATES];
+#define g_dl (g_dl_by_sim[g_cur_sim].cc)
+#define g_dl_t (g_dl_by_sim[g_cur_sim].time)
+#define g_dl_last (g_dl_by_sim[g_cur_sim].last)
+#define g_dl_pci (g_dl_by_sim[g_cur_sim].pci)
+#define g_dl_arfcn (g_dl_by_sim[g_cur_sim].arfcn)
+#define g_dl_ver (g_dl_by_sim[g_cur_sim].version)
+#define g_dl_bad (g_dl_by_sim[g_cur_sim].bad)
+#define g_dl_other_rnti (g_dl_by_sim[g_cur_sim].other_rnti)
 static int mod_for_mcs(int mcs, int t256) {   /* 38.214 Table 5.1.3.1-1 (64QAM) / -2 (256QAM); -1 = reserved */
     if (t256) { if (mcs <= 4) return 0; if (mcs <= 10) return 1; if (mcs <= 19) return 2; if (mcs <= 27) return 3; return -1; }
     if (mcs <= 9) return 0;
@@ -3538,10 +4401,18 @@ static void parse_nr_b887(const uint8_t *b, int n) {
    1.8: s12 @20 (0.1 dB) = DL path loss, averaged over PUSCH (type 4) blocks;
    run5: PL + serving RSRP stays near-constant (see run5 analysis). Single source -> reported, flagged in the md. */
 struct ul_acc { int used; uint32_t n[6], capped[6]; double sum[6], mn[6], mx[6], pmax_sum[6], pl_sum[6]; };
-static struct ul_acc g_ul[8];
-static int64_t g_ul_t; static uint32_t g_ul_ver;
-static int g_ul_pci = -1;
-static long g_ul_arfcn = -1;
+static struct {
+    struct ul_acc cc[8];
+    int64_t time;
+    uint32_t version;
+    int pci;
+    long arfcn;
+} g_ul_by_sim[DIAG_SIM_STATES];
+#define g_ul (g_ul_by_sim[g_cur_sim].cc)
+#define g_ul_t (g_ul_by_sim[g_cur_sim].time)
+#define g_ul_ver (g_ul_by_sim[g_cur_sim].version)
+#define g_ul_pci (g_ul_by_sim[g_cur_sim].pci)
+#define g_ul_arfcn (g_ul_by_sim[g_cur_sim].arfcn)
 static int s12(uint32_t v) { return v >= 2048 ? (int)v - 4096 : (int)v; }
 static void ul_flush(int64_t now) {
     struct jb j; jb_init(&j, "nr_ul_pwr");
@@ -3663,10 +4534,19 @@ struct us_acc {
     uint32_t tb, mcs_n, pucch, srs, prach, mod[6], rank_hist[3], unknown_tx;
     uint64_t bytes, retx, new_bytes, rb_sum, lay_sum, mcs_sum;
 };
-static struct us_acc g_us[8];
-static int64_t g_us_t; static uint32_t g_us_ver; static int g_us_bad;
-static int g_us_pci = -1;
-static long g_us_arfcn = -1;
+static struct {
+    struct us_acc cc[8];
+    int64_t time;
+    uint32_t version;
+    int pci, bad;
+    long arfcn;
+} g_us_by_sim[DIAG_SIM_STATES];
+#define g_us (g_us_by_sim[g_cur_sim].cc)
+#define g_us_t (g_us_by_sim[g_cur_sim].time)
+#define g_us_ver (g_us_by_sim[g_cur_sim].version)
+#define g_us_bad (g_us_by_sim[g_cur_sim].bad)
+#define g_us_pci (g_us_by_sim[g_cur_sim].pci)
+#define g_us_arfcn (g_us_by_sim[g_cur_sim].arfcn)
 static void us_flush(int64_t now) {
     int64_t dt = now - g_us_t;
     const struct b883_l *L = NULL;
@@ -3801,9 +4681,21 @@ static void parse_nr_b883(const uint8_t *b, int n) {
    0x156E v1 header (SCAT diag1xlogparser, 16 B):
      u8 ver, u8 dir (0 DL / 1 UL), u8 has_sdp, u8 call_id_len, u16 len, u16 sip_len, u16 msg_type, u16 status, u32 ?
      then call_id[call_id_len] (NUL included), then the SIP text [sip_len] (NUL included).
-   Privacy: JSON never carries URIs, numbers, IMSI/IMPU/IMPI or IP addresses; Call-ID only as a 32-bit hash.
-   The raw qmdl keeps the full messages (needed for offline decoding). */
+   Summary fields never carry URIs, numbers, identities or IP addresses; Call-ID is a 32-bit hash.
+   The private detail tree is retained only in the live signaling view and removed from diagnostics exports. */
 static uint32_t fnv1a(const char *p, int n) { uint32_t h = 2166136261u; for (int i = 0; i < n; i++) { h ^= (uint8_t)p[i]; h *= 16777619u; } return h; }
+
+/* SIP records already emitted, so the Samsung logcat summary does not duplicate
+   a pcap record of the same message. The old rule suppressed every logcat line
+   for 10 s once the sniffer had produced any SIP, which silently dropped
+   INVITE/200/BYE whenever the capture path missed one (cross-packet
+   reassembly gaps, packet loss); with ESP unwrapping working this became easy
+   to hit. Dedup is per message now and lives in sip_sniff.h so it is unit
+   tested. All timestamps come from mono_ms() (CLOCK_MONOTONIC): mixing it with
+   now_ms() made the window dead. pcap records always go out, so nothing is
+   ever lost. */
+static struct sip_dup_table g_sip_dup;
+
 static int is_hexc(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 /* copy a short free-text field with identifiers removed and JSON-unsafe chars replaced */
 static void redact(const char *in, int n, char *out, int cap) {
@@ -3991,21 +4883,20 @@ static void ims_rrc_hook(int nr, const char *msg) {
     }
 }
 static void uc_sip(int64_t t, int tx, const char *method, int code, const char *cseq_m, long cseq);
-static void parse_ims_sip(const uint8_t *b, int n) {
-    if (n < 16) return;
-    layout_seen(0x156E, b[0], b, n < 16 ? n : 16);   /* header only: never dump SIP text into JSON */
-    if (b[0] != 1) { unknown_layout(0x156E, b[0], b, 4, "version"); return; }
-    int dir = b[1], has_sdp = b[2], cil = b[3], sl = rd16(b + 6), mtype = rd16(b + 8), status = rd16(b + 10);
-    if (16 + cil + sl > n || dir > 1) { unknown_layout(0x156E, b[0], b, 4, "length"); return; }
-    const char *cid = (const char *)b + 16; int cidn = cil; while (cidn > 0 && !cid[cidn - 1]) cidn--;
-    if (sl > 16384) return;
-    char text[16385];
-    memcpy(text, b + 16 + cil, (size_t)sl);
-    text[sl] = 0;
-    const char *t = text;
-    int tn = sl;
-    while (tn > 0 && !t[tn - 1]) tn--;
-    uint32_t h = fnv1a(cid, cidn);
+/* Shared SIP text decoder. The DIAG 0x156E path and the AF_PACKET sniffing
+   thread both land here, so both sources emit one record schema, drive the
+   same registration/call state machine and keep the same privacy rules:
+   decoded_tree_private is for the live view only and is stripped at export
+   time (see excludedDiagnosticKeys in RootDiagViewModel.kt), and the Call-ID
+   is reduced to a 32-bit hash before it reaches any JSON. */
+static int sip_addr_known(const struct sip_sniff_addr *addr) {
+    for (int i = 0; i < (addr->v6 ? 16 : 4); i++) if (addr->b[i]) return 1;
+    return 0;
+}
+
+static void sip_apply(const char *t, int tn, int dir, int has_sdp, uint32_t h,
+                      int mtype, int hdr_status, const char *src,
+                      const struct sip_sniff_pkt *transport) {
     int e = 0; while (e < tn && t[e] != '\r' && t[e] != '\n') e++;
     char method[24] = "", reason[64] = "", cseqm[24] = "", rsn[96] = "", codec[32] = "", pani[32] = "";
     int code = 0, video = 0, expires = -1;
@@ -4035,21 +4926,61 @@ static void parse_ims_sip(const uint8_t *b, int n) {
     else if ((vl = sip_hdr(t, tn, "Contact", "m", &v)) > 0) {
         for (int k = 0; k + 8 < vl; k++) if (!strncasecmp(v + k, "expires=", 8)) { expires = atoi(v + k + 8); break; }
     }
+    int max_forwards = -1;
+    char content_type[64] = "";
+    if ((vl = sip_hdr(t, tn, "Max-Forwards", NULL, &v)) > 0) {
+        int mf = atoi(v);
+        if (mf >= 0 && mf <= 255) max_forwards = mf;
+    }
+    if ((vl = sip_hdr(t, tn, "Content-Type", "c", &v)) > 0) {
+        int m = 0;
+        for (int i = 0; i < vl && m < (int)sizeof(content_type) - 1; i++) {
+            unsigned char ch = (unsigned char)v[i];
+            if (ch == ';' || ch == ' ' || ch == '\t') break;
+            if (isalnum(ch) || ch == '/' || ch == '-' || ch == '+' || ch == '.') content_type[m++] = (char)ch;
+            else { m = 0; break; }
+        }
+        content_type[m] = 0;
+        if (!strchr(content_type, '/')) content_type[0] = 0;
+    }
     if (has_sdp || strstr(t, "application/sdp")) sdp_codec(t, tn, codec, sizeof(codec), &video);
     struct jb j; jb_init(&j, "sip");
-    jb_add(&j, ",\"src\":\"0x156E\",\"dir\":\"%s\",\"call_id\":\"%08x\",\"len\":%d,\"msg_type\":%d", dir ? "UL" : "DL", h, tn, mtype);
+    jb_add(&j, ",\"src\":\"%s\",\"dir\":\"%s\",\"call_id\":\"%08x\",\"len\":%d,\"sip_key\":\"%08x\"",
+           src, dir ? "UL" : "DL", h, tn, sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm));
+    if (transport) {
+        char source[INET6_ADDRSTRLEN] = "", destination[INET6_ADDRSTRLEN] = "";
+        if (sip_addr_known(&transport->src))
+            inet_ntop(transport->src.v6 ? AF_INET6 : AF_INET, transport->src.b, source, sizeof(source));
+        if (sip_addr_known(&transport->dst))
+            inet_ntop(transport->dst.v6 ? AF_INET6 : AF_INET, transport->dst.b, destination, sizeof(destination));
+        jb_add(&j, ",\"transport\":\"%s\",\"src_port\":%d,\"dst_port\":%d",
+               transport->proto == 6 ? "TCP" : "UDP", transport->sport, transport->dport);
+        if (source[0]) jb_add(&j, ",\"src_ip\":\"%s\"", source);
+        if (destination[0]) jb_add(&j, ",\"dst_ip\":\"%s\"", destination);
+    }
+    if (mtype > 0) jb_add(&j, ",\"msg_type\":%d", mtype);
     if (code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", code, reason); else jb_add(&j, ",\"method\":\"%s\"", method);
-    if (status && !code) jb_add(&j, ",\"hdr_status\":%d", status);
+    if (hdr_status && !code) jb_add(&j, ",\"hdr_status\":%d", hdr_status);
     if (cseqm[0]) jb_add(&j, ",\"cseq\":\"%s\"", cseqm);
+    if (cseqn >= 0) jb_add(&j, ",\"cseq_num\":%ld", cseqn);
+    if (max_forwards >= 0) jb_i(&j, "max_forwards", max_forwards);
+    if (content_type[0]) jb_add(&j, ",\"content_type\":\"%s\"", content_type);
     if (has_sdp) jb_add(&j, ",\"sdp\":1");
     if (codec[0]) jb_add(&j, ",\"codec\":\"%s\"", codec);
     if (video) jb_add(&j, ",\"video\":1");
     if (pani[0]) jb_add(&j, ",\"access\":\"%s\"", pani);
     if (expires >= 0) jb_add(&j, ",\"expires\":%d", expires);
     if (rsn[0]) jb_add(&j, ",\"reason_hdr\":\"%s\"", rsn);
-    jb_emit(&j);
+    int json_n = j.n;
+    memcpy(g_signal_json, j.b, (size_t)json_n);
+    json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                       ",\"decoded_tree_private\":");
+    signal_json_string(&json_n, t);
+    g_signal_json[json_n++] = '}';
+    g_signal_json[json_n] = 0;
+    emit_locked(g_signal_json);
+    sip_dup_note(&g_sip_dup, sip_msg_key(dir ? 1 : 0, code, method, cseqn, cseqm), h, mono_ms());
     uc_sip(ev_ms(), dir == 1, method, code, cseqm, cseqn);
-    g_diag_ims_pkts++;
 
     int64_t now = mono_ms();
     /* registration */
@@ -4126,6 +5057,25 @@ static void parse_ims_sip(const uint8_t *b, int n) {
         ims_state_emit("end");
     }
 }
+/* DIAG 0x156E v1: binary header + call_id + SIP text; delegates the text to
+   the shared decoder so pcap and DIAG records stay byte-identical in schema. */
+static void parse_ims_sip(const uint8_t *b, int n) {
+    if (n < 16) return;
+    layout_seen(0x156E, b[0], b, n < 16 ? n : 16);   /* header only: never dump SIP text into JSON */
+    if (b[0] != 1) { unknown_layout(0x156E, b[0], b, 4, "version"); return; }
+    int dir = b[1], has_sdp = b[2], cil = b[3], sl = rd16(b + 6), mtype = rd16(b + 8), status = rd16(b + 10);
+    if (16 + cil + sl > n || dir > 1) { unknown_layout(0x156E, b[0], b, 4, "length"); return; }
+    const char *cid = (const char *)b + 16; int cidn = cil;
+    while (cidn > 0 && !cid[cidn - 1]) cidn--;
+    if (sl > 16384) return;
+    char text[16385];
+    memcpy(text, b + 16 + cil, (size_t)sl);
+    text[sl] = 0;
+    int tn = sl;
+    while (tn > 0 && !text[tn - 1]) tn--;
+    sip_apply(text, tn, dir, has_sdp, fnv1a(cid, cidn), mtype, status, "0x156E", NULL);
+    g_diag_ims_pkts++;
+}
 /* length-prefixed (u8) string inside an IMS log; returns new pos or -1 */
 static int ims_lpstr(const uint8_t *b, int n, int p, const char **s, int *sl) {
     if (p >= n) return -1;
@@ -4199,19 +5149,20 @@ struct psi_st {
     char dnn[24];
     int qfi5qi[64];
 };
-static struct psi_st g_psi[16];
+static struct psi_st g_psi[DIAG_SIM_STATES][16];
 struct ebi_st { int used, ims, qci, linked; };
-static struct ebi_st g_ebi[16];
+static struct ebi_st g_ebi[DIAG_SIM_STATES][16];
 static void update_ims_bearer(const char *why) {
     int inferred = 0, established = 0;
+    for (int sim = 0; sim < DIAG_SIM_STATES; sim++)
     for (int i = 0; i < 16; i++) {
-        if (g_psi[i].used) {
-            established |= g_psi[i].ims == 1;
-            inferred |= g_psi[i].ims == 2;
+        if (g_psi[sim][i].used) {
+            established |= g_psi[sim][i].ims == 1;
+            inferred |= g_psi[sim][i].ims == 2;
         }
-        if (g_ebi[i].used && !g_ebi[i].linked) {
-            established |= g_ebi[i].ims == 1;
-            inferred |= g_ebi[i].ims == 2;
+        if (g_ebi[sim][i].used && !g_ebi[sim][i].linked) {
+            established |= g_ebi[sim][i].ims == 1;
+            inferred |= g_ebi[sim][i].ims == 2;
         }
     }
     int state = established ? 1 : inferred ? 2 : 0;
@@ -4384,17 +5335,62 @@ static void emit_ims_provider(const char *name, const char *status, const char *
     jb_emit(&j);
 }
 
-static void apply_lc_event(const struct lc_event *e) {
+static void emit_sip_with_private(struct jb *j, const char *private_text) {
+    int n = j->n;
+    memcpy(g_signal_json, j->b, (size_t)n);
+    if (private_text && private_text[0]) {
+        n += snprintf(g_signal_json + n, sizeof(g_signal_json) - (size_t)n,
+                      ",\"raw_text_private\":");
+        signal_json_string(&n, private_text);
+    }
+    g_signal_json[n++] = '}';
+    g_signal_json[n] = 0;
+    emit_locked(g_signal_json);
+}
+
+static void apply_lc_event(const struct lc_event *e, const char *private_sip) {
     if (!e) return;
     switch (e->kind) {
     case LC_SIP_SAMSUNG: {
-        struct jb j; jb_init(&j, "sip");
-        jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\"", e->tx ? "UL" : "DL");
-        if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
-        else jb_add(&j, ",\"method\":\"%s\"", e->method);
-        if (e->cseq >= 0) jb_add(&j, ",\"cseq\":\"%ld %s\"", e->cseq, e->cseq_m);
-        if (g_uc.active && g_uc.have_sip && !g_uc.ended) jb_add(&j, ",\"call_n\":%d", g_uc.n);
-        jb_emit(&j);
+        int64_t msg_t = mono_ms();
+        uint32_t key = sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m);
+        if (!sip_dup_has(&g_sip_dup, key, e->call_hash, msg_t, 3000)) {
+            struct jb j; jb_init(&j, "sip");
+            jb_add(&j, ",\"src\":\"logcat\",\"fmt\":\"samsung\",\"dir\":\"%s\",\"sip_key\":\"%08x\"",
+                   e->tx ? "UL" : "DL", sip_msg_key(e->tx ? 1 : 0, e->code, e->method, e->cseq, e->cseq_m));
+            if (e->call_hash) jb_add(&j, ",\"call_id\":\"%08x\"", e->call_hash);
+            if (e->code) jb_add(&j, ",\"status\":%d,\"reason\":\"%s\"", e->code, e->reason);
+            else jb_add(&j, ",\"method\":\"%s\"", e->method);
+            if (e->cseq >= 0) jb_add(&j, ",\"cseq\":\"%ld %s\"", e->cseq, e->cseq_m);
+            if (g_uc.active && g_uc.have_sip && !g_uc.ended) jb_add(&j, ",\"call_n\":%d", g_uc.n);
+            if (e->raw && e->raw[0]) {
+                /* The Samsung IMS stack logs the SIP line it is about to send or
+                   has received, on the AP, before any IPSec/TLS protection.
+                   decoded_tree_private carries the redacted line for the live
+                   detail view; sip_text is the same line with the Call-ID
+                   hashed, safe for the journal and the export. */
+                char exportable[4200];
+                sip_export_text(e->raw, exportable, sizeof(exportable));
+                int json_n = j.n;
+                memcpy(g_signal_json, j.b, (size_t)json_n);
+                json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                                   ",\"sip_text\":");
+                signal_json_string(&json_n, exportable);
+                json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                                   ",\"decoded_tree_private\":");
+                signal_json_string(&json_n, e->raw);
+                if (private_sip && private_sip[0]) {
+                    json_n += snprintf(g_signal_json + json_n, sizeof(g_signal_json) - (size_t)json_n,
+                                       ",\"raw_text_private\":");
+                    signal_json_string(&json_n, private_sip);
+                }
+                g_signal_json[json_n++] = '}';
+                g_signal_json[json_n] = 0;
+                emit_locked(g_signal_json);
+            } else {
+                emit_sip_with_private(&j, private_sip);
+            }
+        }
         uc_sip(e->t_ms, e->tx == 1, e->method, e->code, e->cseq_m, e->cseq);
         g_lc_sip++;
         break;
@@ -4403,7 +5399,7 @@ static void apply_lc_event(const struct lc_event *e) {
         struct jb j; jb_init(&j, "sip");
         jb_add(&j, ",\"src\":\"logcat\",\"tentative\":1");
         if (e->code) jb_add(&j, ",\"status\":%d", e->code); else jb_add(&j, ",\"method\":\"%s\"", e->method);
-        jb_emit(&j);
+        emit_sip_with_private(&j, private_sip);
         g_lc_sip++;
         break;
     }
@@ -4553,9 +5549,11 @@ static void *logcat_thread(void *arg) {
             struct lc_event ev;
             int fmt = g_lc_fmt;
             if (!lc_parse_line(red, fmt, &fmt, &ev)) continue;
+            char private_sip[4096];
+            lc_extract_sip_text(line, private_sip, sizeof(private_sip));
             pthread_mutex_lock(&g_mu);
             if (fmt) g_lc_fmt = 1;
-            apply_lc_event(&ev);
+            apply_lc_event(&ev, private_sip);
             pthread_mutex_unlock(&g_mu);
         }
         fclose(in);
@@ -4572,6 +5570,288 @@ static void *logcat_thread(void *arg) {
         if (backoff < 30000) backoff *= 2;
     }
     return NULL;
+}
+
+/* --- AF_PACKET SIP sniffer ------------------------------------------ */
+/* Samsung's IMS stack runs on the AP: SIP leaves the phone as plain UDP/TCP
+   datagrams on the IMS PDN and never shows up as DIAG log code 0x156E. That was
+   verified twice on an SM-S9370 QMDL (run6 and run10: real VoNR/EPS-fallback
+   calls, 0x156E subscribed in the mask, zero packets). Cellular-Pro reads the
+   same datagrams with a renamed tcpdump (dcidaemon, libpcap 1.9.0); the
+   collector already runs as root, so it sniffs port 5060 itself instead of
+   shipping a capture binary. Records go through the same sip_apply() as the
+   DIAG path, so the live detail view, the export redaction and the
+   registration/call state machine behave identically for both sources.
+   TCP streams are reassembled by Content-Length (see sip_sniff.h). */
+#define PCAP_BUF 65536
+
+/* Counters live in the sniffer thread and are published once a second under
+   g_mu, so the status line never races with packet processing. The first
+   version bound ETH_P_IP/ETH_P_IPV6 on the packet socket and saw zero packets:
+   rmnet data devices are RAWIP, they have no ethertype, so the kernel delivers
+   nothing to an ETH_P_IP socket. It now binds ETH_P_ALL and sorts v4/v6 by the
+   version nibble, which is what tcpdump does on the same devices. SIP is also
+   accepted on a non-5060 port when the first line is a SIP request/status
+   line, because operators pick the P-CSCF port from the network. */
+struct pcap_port_stat { int port; unsigned long n; };
+struct pcap_snapshot {
+    unsigned long pkts, sip, ip, ip4, ip6, udp, tcp, esp, esp4, esp6, esp_null, sip_offport;
+    struct pcap_port_stat ports[8];
+};
+static int g_pcap_started;
+static pthread_t g_pcap_th;
+static struct pcap_snapshot g_pcap_snap;   /* published under g_mu */
+static struct pcap_snapshot l_pcap;        /* owned by the sniffer thread */
+static struct sip_tcp_flow g_pcap_tcp[SIP_TCP_FLOWS];
+
+static void pcap_port_note(int port) {
+    if (port <= 0) return;
+    for (int i = 0; i < 8; i++)
+        if (l_pcap.ports[i].n && l_pcap.ports[i].port == port) { l_pcap.ports[i].n++; return; }
+    int slot = -1;
+    unsigned long min = ~0UL;
+    for (int i = 0; i < 8; i++) {
+        if (!l_pcap.ports[i].n) { slot = i; break; }
+        if (l_pcap.ports[i].n < min) { min = l_pcap.ports[i].n; slot = i; }
+    }
+    if (slot >= 0) { l_pcap.ports[slot].port = port; l_pcap.ports[slot].n = 1; }
+}
+
+static void pcap_publish(void) {
+    pthread_mutex_lock(&g_mu);
+    g_pcap_snap = l_pcap;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void pcap_sip_record(const uint8_t *raw, int len, int ul,
+                            const struct sip_sniff_pkt *transport) {
+    if (len <= 0 || len > 16384) return;   /* same cap as the 0x156E path */
+    char text[16385];
+    memcpy(text, raw, (size_t)len);
+    text[len] = 0;
+    if (!sip_sniff_is_sip(text, len)) return;
+    /* Same FNV1a over the Call-ID value as the 0x156E path, so both sources
+       join the same call record when both are available. */
+    uint32_t h = 0;
+    const char *v;
+    int vl = sip_hdr(text, len, "Call-ID", "i", &v);
+    if (vl > 0) {
+        int n = 0;
+        while (n < vl && v[n] != '\r' && v[n] != '\n' && v[n] != ' ' && v[n] != ';') n++;
+        h = fnv1a(v, n);
+    }
+    int has_sdp = 0;
+    for (int i = 0; i + 3 < len; i++)
+        if (text[i] == 'm' && text[i + 1] == '=' && (text[i + 2] == 'a' || text[i + 2] == 'v')) { has_sdp = 1; break; }
+    pthread_mutex_lock(&g_mu);
+    sip_apply(text, len, ul ? 1 : 0, has_sdp, h, 0, 0, "pcap", transport);
+    pthread_mutex_unlock(&g_mu);
+    l_pcap.sip++;
+}
+
+static void pcap_tcp_cb(const char *text, int len, int ul, void *ctx) {
+    pcap_sip_record((const uint8_t *)text, len, ul,
+                    (const struct sip_sniff_pkt *)ctx);
+}
+
+/* Final next-header of an IPv6 packet, following extension headers (0/43/60/
+   51) so an ESP-protected IMS bearer is visible by next header 50 wherever the
+   ESP header sits. Returns -1 when the chain cannot be walked. */
+/* Returns the IPv6 L4 offset and protocol number, walking the extension-header
+   chain (0/43/60, AH 51); fragments are rejected. -1 when the chain is broken. */
+static int pcap_ipv6_l4(const uint8_t *p, int n, int *nh_out) {
+    if (n < 40) return -1;
+    int nh = p[6];
+    int off = 40;
+    int rem = n - 40;
+    for (int hops = 0; hops < 8; hops++) {
+        if (nh == 6 || nh == 17 || nh == 50) break;
+        if (nh == 44 || rem < 8) return -1;
+        int hlen;
+        if (nh == 0 || nh == 43 || nh == 60) hlen = (p[off + 1] + 1) * 8;
+        else if (nh == 51) hlen = (p[off + 1] + 2) * 4;
+        else return -1;
+        if (hlen < 8 || hlen > rem) return -1;
+        nh = p[off];
+        off += hlen;
+        rem -= hlen;
+    }
+    *nh_out = nh;
+    return off;
+}
+
+/* One IMS signalling datagram/segment. UDP is a whole message; TCP goes to the
+   reassembler. Off-port traffic is accepted when the first line is a SIP
+   request/status line (UDP) or the connection adopts on its first segment
+   (TCP, see sip_tcp_feed). */
+static void pcap_sip_handle(struct sip_sniff_pkt *p, int trusted, int ul) {
+    /* sip_tcp_feed selects its per-direction stream slot from p->ul. Keep the
+       AF_PACKET direction on the parsed packet before handing off TCP data. */
+    p->ul = ul ? 1 : 0;
+    int hit = sip_sniff_port_hit(p);
+    if (p->proto == 17) {
+        l_pcap.udp++;
+        pcap_port_note(p->dport);
+        if (hit) {
+            l_pcap.pkts++;
+            pcap_sip_record(p->payload, p->payload_len, ul, p);
+        } else if (sip_sniff_is_sip((const char *)p->payload, p->payload_len)) {
+            /* The P-CSCF port is network-assigned; accept any plaintext
+               datagram whose first line is a SIP request/status line. */
+            l_pcap.sip_offport++;
+            l_pcap.pkts++;
+            pcap_sip_record(p->payload, p->payload_len, ul, p);
+        }
+    } else {
+        l_pcap.tcp++;
+        pcap_port_note(p->dport);
+        int looks_sip = p->payload_len >= 8 &&
+                        sip_sniff_is_sip((const char *)p->payload, p->payload_len > 128 ? 128 : p->payload_len);
+        /* trusted marks an ESP-unwrapped IMS bearer: the UE side of the TCP
+           connection uses a random port (8101 in the reference capture), so
+           only the flow table can decide whether a later segment belongs to an
+           adopted SIP stream. Untrusted traffic must look like SIP up front. */
+        if (!hit && !looks_sip && !trusted) return;
+        l_pcap.pkts++;
+        sip_tcp_feed(g_pcap_tcp, SIP_TCP_FLOWS, p, trusted || hit, pcap_tcp_cb, p, mono_ms());
+    }
+}
+
+/* ESP with NULL encryption: the inner TCP/UDP header and the SIP payload are
+   in clear behind the 8-byte ESP header (this is the SM-S9370 / China Telecom
+   signalling bearer; tcpdump shows plaintext SIP there with port-s=5062). A
+   real cipher leaves garbage where the TCP header would be, so sip_sniff_tcp
+   fails and nothing is emitted. */
+static void pcap_handle_esp(const uint8_t *pkt, int esp_off, int ip_total, int v6, int ul) {
+    int esp_len = ip_total - esp_off;
+    const uint8_t *inner;
+    int inner_len, nh;
+    l_pcap.esp++;
+    if (!sip_sniff_esp_null(pkt + esp_off, esp_len, &inner, &inner_len, &nh)) return;
+    l_pcap.esp_null++;
+    struct sip_sniff_pkt p;
+    memset(&p, 0, sizeof(p));
+    if (nh == 6) {
+        /* The inner packet hides the addresses; the port pair alone keys the
+           flow table, which is enough for the single signalling connection. */
+        if (!sip_sniff_tcp(inner, inner_len, &p)) return;
+        if (v6) {
+            p.src.v6 = p.dst.v6 = 1;
+            memcpy(p.src.b, pkt + 8, 16);
+            memcpy(p.dst.b, pkt + 24, 16);
+        } else {
+            memcpy(p.src.b, pkt + 12, 4);
+            memcpy(p.dst.b, pkt + 16, 4);
+        }
+    } else {
+        if (!sip_sniff_udp(inner, inner_len, &p)) return;
+        if (v6) {
+            p.src.v6 = p.dst.v6 = 1;
+            memcpy(p.src.b, pkt + 8, 16);
+            memcpy(p.dst.b, pkt + 24, 16);
+        } else {
+            memcpy(p.src.b, pkt + 12, 4);
+            memcpy(p.dst.b, pkt + 16, 4);
+        }
+    }
+    p.ul = ul;   /* direction comes from the outer ESP packet, not the inner one */
+    pcap_sip_handle(&p, 1, ul);
+}
+
+static void pcap_handle(const uint8_t *pkt, int n, int ul) {
+    if (n < 20) return;
+    int ver = pkt[0] >> 4;
+    if (ver != 4 && ver != 6) return;             /* not IP */
+    l_pcap.ip++;
+    if (ver == 4) {
+        l_pcap.ip4++;
+        int ihl = (pkt[0] & 15) * 4;
+        int total = (pkt[2] << 8) | pkt[3];
+        if (ihl < 20 || total < ihl || total > n) return;
+        int frag = ((pkt[6] & 0x1f) << 8) | pkt[7];
+        if (frag & 0x1fff) return;
+        if (pkt[9] == 50) { l_pcap.esp4++; pcap_handle_esp(pkt, ihl, total, 0, ul); return; }
+        struct sip_sniff_pkt p;
+        if (!sip_sniff_ipv4(pkt, n, &p)) return;
+        p.ul = ul;
+        pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
+    } else {
+        l_pcap.ip6++;
+        int total = 40 + ((pkt[4] << 8) | pkt[5]);
+        if (total > n) total = n;
+        int nh = 0;
+        int off = pcap_ipv6_l4(pkt, total, &nh);
+        if (off < 0) return;
+        if (nh == 50) { l_pcap.esp6++; pcap_handle_esp(pkt, off, total, 1, ul); return; }
+        struct sip_sniff_pkt p;
+        if (!sip_sniff_ipv6(pkt, n, &p)) return;
+        p.ul = ul;
+        pcap_sip_handle(&p, sip_sniff_port_hit(&p), ul);
+    }
+}
+
+static void *pcap_thread(void *arg) {
+    (void)arg;
+    char *buf = malloc(PCAP_BUF);
+    if (!buf) return NULL;
+    int backoff = 2000;
+    while (!g_stop) {
+        int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_ALL));
+        if (fd < 0) {
+            char why[48];
+            snprintf(why, sizeof(why), "socket_errno:%d", errno);
+            pthread_mutex_lock(&g_mu);
+            emit_ims_provider("af_packet", "unavailable", "false", why);
+            pthread_mutex_unlock(&g_mu);
+            lc_wait_ms(backoff);
+            if (backoff < 60000) backoff *= 2;
+            continue;
+        }
+        elog("SIP sniffer started (fd=%d, ETH_P_ALL)", fd);
+        pthread_mutex_lock(&g_mu);
+        emit_ims_provider("af_packet", "available", "true", "sip_any_port");
+        pthread_mutex_unlock(&g_mu);
+        backoff = 2000;
+        while (!g_stop) {
+            struct pollfd pf = { .fd = fd, .events = POLLIN };
+            int ready = poll(&pf, 1, 500);
+            if (ready < 0 && errno != EINTR) break;
+            if (ready > 0 && (pf.revents & POLLIN)) {
+                for (int burst = 0; burst < 128; burst++) {
+                    struct sockaddr_ll sll;
+                    socklen_t sln = sizeof(sll);
+                    ssize_t n = recvfrom(fd, buf, PCAP_BUF, MSG_DONTWAIT, (struct sockaddr *)&sll, &sln);
+                    if (n <= 0) break;
+                    int ul = (sll.sll_pkttype == PACKET_OUTGOING) ? 1 : 0;
+                    pcap_handle((const uint8_t *)buf, (int)n, ul);
+                }
+            }
+            pcap_publish();
+        }
+        close(fd);
+        pcap_publish();
+        elog("SIP sniffer stopped: ip %lu, udp %lu, tcp %lu, esp4 %lu, sip %lu (off-port %lu)",
+             l_pcap.ip, l_pcap.udp, l_pcap.tcp, l_pcap.esp4, l_pcap.sip, l_pcap.sip_offport);
+        if (!g_stop) lc_wait_ms(backoff);
+    }
+    free(buf);
+    return NULL;
+}
+
+static void pcap_start(void) {
+    if (g_pcap_started) return;
+    g_pcap_started = 1;
+    if (pthread_create(&g_pcap_th, NULL, pcap_thread, NULL) != 0) {
+        g_pcap_started = 0;
+        elog("SIP sniffer thread could not be started");
+    }
+}
+
+static void pcap_stop(void) {
+    if (!g_pcap_started) return;
+    /* g_stop is already set; the poll loop wakes within 500 ms. */
+    pthread_join(g_pcap_th, NULL);
+    g_pcap_started = 0;
 }
 
 static void logcat_start(void) {
@@ -4595,23 +5875,77 @@ static void logcat_stop(void) {
     }
 }
 
+static void nr_statistics_reset(void) {
+    memset(g_pd_prev, 0, sizeof(g_pd_prev));
+    memset(g_pd_base, 0, sizeof(g_pd_base));
+    g_pd_t = 0;
+    memset(g_nr_layer, 0, sizeof(g_nr_layer));
+    nr_csf_reset(&g_csf);
+    g_dl_t = g_dl_last = g_ul_t = g_us_t = 0;
+    memset(g_dl, 0, sizeof(g_dl));
+    memset(g_ul, 0, sizeof(g_ul));
+    memset(g_us, 0, sizeof(g_us));
+    g_dl_bad = g_dl_other_rnti = g_us_bad = 0;
+}
+
 static void *decode_worker(void *arg) {
     (void)arg;
     uint8_t tmp[DIAG_Q_SLOT];
+    struct diag_epoch_barrier nr_epochs[DIAG_SIM_STATES] = {0};
+    /* Let cumulative snapshots through often enough to keep a PHY rate, without
+       putting them ahead of signalling or ahead of a short run of CQI/TB samples. */
+    int samples_since_cumulative = 0;
     for (;;) {
         pthread_mutex_lock(&g_dq_mu);
-        while (!g_stop && diag_q_empty(&g_dq)) pthread_cond_wait(&g_dq_cv, &g_dq_mu);
-        if (diag_q_empty(&g_dq)) {
+        while (!g_stop && diag_q_empty(&g_dq) && diag_q_empty(&g_dq_lo) && !diag_latest_pending(&g_latest))
+            pthread_cond_wait(&g_dq_cv, &g_dq_mu);
+        if (diag_q_empty(&g_dq) && diag_q_empty(&g_dq_lo) && !diag_latest_pending(&g_latest)) {
             pthread_mutex_unlock(&g_dq_mu);
             break;
         }
         struct diag_q_item it;
-        diag_q_pop(&g_dq, &it);
+        int high = !diag_q_empty(&g_dq);
+        int coalesced = 0;
+        int got;
+        if (high) got = diag_q_pop(&g_dq, &it);
+        else if (!diag_q_empty(&g_dq_lo) &&
+                 (samples_since_cumulative < 16 || !diag_latest_pending(&g_latest))) {
+            got = diag_q_pop(&g_dq_lo, &it);
+            if (got) samples_since_cumulative++;
+        } else {
+            got = diag_latest_pop(&g_latest, &it);
+            coalesced = 1;
+            if (got) samples_since_cumulative = 0;
+        }
+        if (!got) {
+            pthread_mutex_unlock(&g_dq_mu);
+            continue;
+        }
         uint16_t n = it.len;
         memcpy(tmp, it.data, n);
+        uint64_t timestamp = n >= 12 ? rd64(tmp + 4) : 0;
+        int sim = diag_sim_state(it.sim);
+        struct diag_epoch_barrier *nr_epoch = &nr_epochs[sim];
+        if (!high && !diag_epoch_allows(nr_epoch, timestamp)) {
+            if (coalesced) diag_latest_drop_epoch(&g_latest, n);
+            else diag_q_drop_epoch(&g_dq_lo, n);
+            pthread_mutex_unlock(&g_dq_mu);
+            continue;
+        }
         pthread_mutex_unlock(&g_dq_mu);
         pthread_mutex_lock(&g_mu);
-        handle_record(tmp, n);
+        g_cur_sim = sim;
+        int previous_pci = g_nr.pci;
+        long previous_arfcn = g_nr.arfcn;
+        handle_record(tmp, n, it.sim);
+        if (high && (previous_pci != g_nr.pci || previous_arfcn != g_nr.arfcn)) {
+            diag_epoch_mark(nr_epoch, timestamp);
+            nr_statistics_reset();
+        } else if (high && nr_epoch->active && !nr_epoch->timestamp && timestamp) {
+            /* An untimed transition stays closed until a timed high-priority
+               record provides a conservative boundary for later statistics. */
+            diag_epoch_mark(nr_epoch, timestamp);
+        }
         pthread_mutex_unlock(&g_mu);
     }
     return NULL;
@@ -4658,7 +5992,17 @@ static double ambr_mbps(const uint8_t *field) {
     return units[unit] * ((field[1] << 8) | field[2]);
 }
 
+/* Deduplicate repeated nas_release bursts for the same (rat, session_id)
+ * within 2 s: Qualcomm emits both embedded 5GMM NAS Transport (0xB80A/0xB80B)
+ * and plain 5GSM (0xB800/0xB801) for Release Command (0xD3) and Release
+ * Complete (0xD4), which previously emitted 4 identical nas_release events.
+ * Cleared on fresh session establishment (0xC2 / 0xC1 / 0xC5). */
+static int64_t g_last_nas_release_ms[2][DIAG_SIM_STATES][16];
 static void emit_nas_release(int nr, int id) {
+    int64_t now = mono_ms();
+    int64_t *last = (id >= 0 && id < 16) ? &g_last_nas_release_ms[nr ? 1 : 0][g_cur_sim][id] : NULL;
+    if (last && *last && now >= *last && now - *last < 2000) return;
+    if (last) *last = now ? now : 1;
     struct jb j; jb_init(&j, "nas_release");
     jb_add(&j, ",\"rat\":\"%s\",\"%s\":%d", nr ? "NR" : "LTE", nr ? "psi" : "ebi", id);
     jb_emit(&j);
@@ -4667,7 +6011,7 @@ static void nr_5gsm(const uint8_t *sm, int n, int dl) {
     if (n < 4 || sm[0] != 0x2e) return;
     int psi = sm[1] & 15, mt = sm[3], p;
     if (!psi) return;
-    struct psi_st *s = &g_psi[psi];
+    struct psi_st *s = &g_psi[g_cur_sim][psi];
     double dl_ambr = NA_F, ul_ambr = NA_F;
     if (mt == 0xc2) {   /* PDU SESSION ESTABLISHMENT ACCEPT: sel type/SSC (1), QoS rules LV-E, AMBR LV */
         p = 5; if (p + 2 > n) return;
@@ -4679,6 +6023,7 @@ static void nr_5gsm(const uint8_t *sm, int n, int dl) {
             ul_ambr = ambr_mbps(sm + p + 3);
         }
         p += ambr_len;
+        g_last_nas_release_ms[1][g_cur_sim][psi] = 0;
         memset(s, 0, sizeof(*s)); s->used = 1;
         s->pdu_type = sm[4] & 7;
         s->ssc_mode = (sm[4] >> 4) & 7;
@@ -4796,25 +6141,38 @@ static void parse_lte_esm_plain(const uint8_t *b, int n, int dl) {
     const uint8_t *m = b + 4; int ml = n - 4;
     if ((m[0] & 15) != 2) return;
     int ebi = m[0] >> 4, mt = m[2];
-    struct ebi_st *e = &g_ebi[ebi];
+    struct ebi_st *e = &g_ebi[g_cur_sim][ebi];
     if (mt == 0xc1 && dl && ml >= 5) {          /* EPS QoS LV at 3, APN LV next */
         int ql = m[3], qci = ql ? m[4] : 0, p = 4 + ql;
         if (p >= ml) return;
-        char apn[101] = ""; int al = m[p]; if (p + 1 + al <= ml) nas_dnn(m + p + 1, al, apn, sizeof(apn));
+        char apn[101] = ""; int al = m[p];
+        if (al < 1 || p + 1 + al >= ml) return;
+        nas_dnn(m + p + 1, al, apn, sizeof(apn));
+        /* Skip the PDN address LV, then pick up the optional APN-AMBR (0x5E) so
+           an EPS-fallback session shows its bit rates like the 5GS one does. */
+        double dl_kbps = 0, ul_kbps = 0;
+        int q = p + 1 + al;
+        if (m[q] < 1 || m[q] > ml - q - 1) return;
+        q += 1 + m[q];
+        lte_apn_ambr(m + q, ml - q, &dl_kbps, &ul_kbps);
+        g_last_nas_release_ms[0][g_cur_sim][ebi] = 0;
         memset(e, 0, sizeof(*e)); e->used = 1; e->qci = qci; e->ims = is_ims_name(apn);
         struct jb j; jb_init(&j, "nas_pdu");
         jb_add(&j, ",\"rat\":\"LTE\",\"ebi\":%d,\"apn\":\"%s\",\"qci\":%d,\"ims\":%d", ebi, apn, qci, e->ims);
+        if (dl_kbps > 0) jb_add(&j, ",\"ambr_dl_mbps\":%.3f", dl_kbps / 1000.0);
+        if (ul_kbps > 0) jb_add(&j, ",\"ambr_ul_mbps\":%.3f", ul_kbps / 1000.0);
         jb_emit(&j);
         if (e->ims) ims_event(NULL, "ims_pdn_up", "LTE");
         update_ims_bearer("ims_pdu");
     } else if (mt == 0xc5 && dl && ml >= 5) {   /* linked EBI in byte 3 low nibble, EPS QoS LV at 4 */
         int linked = m[3] & 15, ql = m[4], qci = ql ? (ml > 5 ? m[5] : 0) : 0;
-        memset(e, 0, sizeof(*e)); e->used = 1; e->qci = qci; e->linked = linked; e->ims = g_ebi[linked].ims;
+        g_last_nas_release_ms[0][g_cur_sim][ebi] = 0;
+        memset(e, 0, sizeof(*e)); e->used = 1; e->qci = qci; e->linked = linked; e->ims = g_ebi[g_cur_sim][linked].ims;
         /* 2.2: after N1 interworking (EPS fallback) the IMS default bearer was never activated on LTE: infer it from QCI 1 */
-        if (!e->ims && qci == 1 && !g_ebi[linked].used && linked) {
-            g_ebi[linked].used = 1; g_ebi[linked].ims = 2; e->ims = 2;
+        if (!e->ims && qci == 1 && !g_ebi[g_cur_sim][linked].used && linked) {
+            g_ebi[g_cur_sim][linked].used = 1; g_ebi[g_cur_sim][linked].ims = 2; e->ims = 2;
             update_ims_bearer("ims_pdu_inferred");
-        } else if (!e->ims && g_ebi[linked].ims) e->ims = g_ebi[linked].ims;
+        } else if (!e->ims && g_ebi[g_cur_sim][linked].ims) e->ims = g_ebi[g_cur_sim][linked].ims;
         struct jb j; jb_init(&j, "nas_qos");
         jb_add(&j, ",\"rat\":\"LTE\",\"ebi\":%d,\"linked_ebi\":%d,\"qci\":%d,\"ims\":%d", ebi, linked, qci, e->ims);
         jb_emit(&j);
@@ -4826,14 +6184,14 @@ static void parse_lte_esm_plain(const uint8_t *b, int n, int dl) {
         memset(e, 0, sizeof(*e));
         update_ims_bearer("ims_pdu");
         int still1 = 0, still2 = 0;
-        for (int i = 0; i < 16; i++) if (g_ebi[i].used) { if (g_ebi[i].qci == 1) still1 = 1; if (g_ebi[i].qci == 2) still2 = 1; }
+        for (int i = 0; i < 16; i++) if (g_ebi[g_cur_sim][i].used) { if (g_ebi[g_cur_sim][i].qci == 1) still1 = 1; if (g_ebi[g_cur_sim][i].qci == 2) still2 = 1; }
         if (q == 2) uc_video(still2);
         /* 2.2: a QCI 2 (video / video ringback) bearer going away must not end the voice call */
         if ((q == 1 && !still1) || (q == 2 && !still1 && !still2)) voice_update("LTE", 0, 0, "bearer_deactivated");
     }
 }
 
-/* Plain NAS mandatory fields. Mobile identities and security material stay out of the view. */
+/* Plain NAS summary fields omit mobile identities; the detail tree has the explicit private-field view. */
 static void add_nas_detail(struct jb *j, int nr, int pd, const uint8_t *p, int n) {
     if (nr && pd == 0x2e && n >= 4) {
         jb_add(j, ",\"psi\":%d,\"pti\":%d", p[1], p[2]);
@@ -4932,8 +6290,10 @@ static void emit_nas(uint16_t code, const uint8_t *body, int len) {
     char name[96];
     nas_msg_name(pdu, remaining, !ul, name, sizeof(name));
     struct sd_out out = { g_signal_tree, 0, sizeof(g_signal_tree), 0 };
-    int incomplete = nas_render(&out, pdu, remaining, !ul, 0, 0) != 0 || out.trunc;
-    emit_signaling(&j, &out, incomplete, name, NULL);
+    struct sd_out private_out = { g_signal_tree_private, 0, sizeof(g_signal_tree_private), 0 };
+    int incomplete = nas_render(&out, pdu, remaining, !ul, 0, 0, 0) != 0 || out.trunc;
+    if (strstr(out.b, "已隐藏")) nas_render(&private_out, pdu, remaining, !ul, 0, 0, 1);
+    emit_signaling(&j, &out, &private_out, incomplete, name, NULL, pdu, remaining);
     if (plain && type_offset < remaining) emit_nas_mobility(nr, ul, pd, pdu, remaining);
 }
 
@@ -4962,9 +6322,18 @@ static int nr_rach_ta(const uint8_t *body, int len) {
     return -1;
 }
 
-static void handle_record(const uint8_t *rec, int len) {
+/* B168 LTE RACH MSG2: the RAR's timing advance. Version 24 only (the X60/X70/
+ * X80/X85 generations send it; v1 never appeared in a log). The 11-byte body
+ * after the version byte carries: bit@24..26 cell index (0 = PCell, so an
+ * SCell's own RACH does not replace the serving value), bit@50 the
+ * timing_advance_included flag (clear on a failed RACH), TA = bit@72..87, a
+ * 16-bit index <= 1282 (0xFFFF is the modem's "not present" filler). Layout
+ * from qcom-band-menu, itself verified on X60-X85 logs. */
+static void handle_record(const uint8_t *rec, int len, int sim) {
     /* log record: len(2) code(2) ts(8) body */
     if (len < 12) return;
+    g_cur_sim = diag_sim_state(sim);
+    g_sim_pkts[g_cur_sim]++;
     uint16_t code = rd16(rec + 2);
     const uint8_t *body = rec + 12;
     int blen = len - 12;
@@ -4998,6 +6367,8 @@ static void handle_record(const uint8_t *rec, int len) {
     case 0xB16D: parse_lte_b16d(body, blen); break;
     case 0xB16E: parse_lte_b16e(body, blen); break;
     case 0xB173: parse_lte_b173(body, blen); break;
+    case 0xB126: parse_lte_b126(body, blen); break;
+    case 0xB184: parse_lte_b184(body, blen); break;
     case 0xB087: case 0xB097: case 0xB0A4: case 0xB0B4:
         parse_lte_layer_stats(code, body, blen); break;
     case 0xB063: case 0xB064: parse_lte_mac_tb(code, body, blen); break;
@@ -5023,6 +6394,22 @@ static void handle_record(const uint8_t *rec, int len) {
     case 0xB0E2: emit_nas(code, body, blen); parse_lte_esm_plain(body, blen, 1); break;
     case 0xB0E3: emit_nas(code, body, blen); parse_lte_esm_plain(body, blen, 0); break;
     case 0xB0EC: case 0xB0ED: emit_nas(code, body, blen); break;
+    case 0xB168: {
+        /* LTE RACH MSG2: the RAR's timing advance, PCell only. */
+        if (blen < 12) break;
+        if (body[0] != 24) { layout_seen(code, body[0], body, blen < 12 ? blen : 12); break; }
+        int ta = lte_rach_ta(body, blen);
+        if (ta < 0) break;
+        struct jb j; jb_init(&j, "lte_rach");
+        jb_add(&j, ",\"rat\":\"LTE\",\"src\":\"0xB168\",\"msg\":\"RACH MSG2\",\"display_msg\":\"RACH MSG2 TA %d\""
+                   ",\"ver\":%u,\"ta\":%d,\"len\":%d", ta, body[0], ta, blen);
+        if (g_lte.pci >= 0 && g_lte.arfcn >= 0 && g_lte.t_seen && mono_ms() - g_lte.t_seen <= 3000) {
+            jb_i(&j, "pci", g_lte.pci);
+            jb_i(&j, "arfcn", (int)g_lte.arfcn);
+        }
+        jb_emit(&j);
+        break;
+    }
     case 0x1830: parse_ims_1830(body, blen); break;
     case 0x1832: parse_ims_1832(body, blen); break;
     case 0x1568: ims_media_count(0, code, body, blen); break;
@@ -5033,7 +6420,7 @@ static void handle_record(const uint8_t *rec, int len) {
     case 0xB889: case 0xB88A: {
         if (blen < 4) break;
         struct jb j; jb_init(&j, "nr_rach");
-        jb_add(&j, ",\"src\":\"0x%04X\",\"msg\":\"%s\",\"ver\":\"%u.%u\",\"len\":%d",
+        jb_add(&j, ",\"rat\":\"NR\",\"src\":\"0x%04X\",\"msg\":\"%s\",\"ver\":\"%u.%u\",\"len\":%d",
                code, code == 0xB889 ? "RACH trigger" : "RACH attempt", rd16(body + 2), rd16(body), blen);
         if (code == 0xB88A) {
             layout_seen(code, rd32(body), body, blen);
@@ -5067,16 +6454,26 @@ static void on_log(unsigned char *ptr, int len) {
         atomic_fetch_add_explicit(&g_dci_bad_frames, 1, memory_order_relaxed);
         return;
     }
-    int pos = 0;
-    while (len - pos >= 12) {
-        int rl = rd16(ptr + pos);
-        if (rl < 12 || rl > len - pos) break;
+    int pos = 0, parsed;
+    struct diag_log_view log;
+    while ((parsed = diag_log_next(ptr, len, &pos, &log)) > 0) {
+        int sim = log.sim;
+        int rl = log.len;
+        const uint8_t *rec = log.record;
         pthread_mutex_lock(&g_mu);
-        qmdl_write_locked(ptr + pos, (uint16_t)rl);
+        qmdl_write_locked(rec, (uint16_t)rl);
         pthread_mutex_unlock(&g_mu);
+        if (log.extended && sim == DIAG_SIM_UNKNOWN) {
+            /* Keep the raw record, but do not mix unsupported subscriptions
+               with untagged state or discard later frames in this callback. */
+            atomic_fetch_add_explicit(&g_sim_unsupported_logs, 1, memory_order_relaxed);
+            continue;
+        }
+        atomic_fetch_add_explicit(log.extended ? &g_sim_tagged_logs : &g_sim_untagged_logs,
+                                  1, memory_order_relaxed);
         if (!g_dq_started || rl > DIAG_Q_SLOT) {
             pthread_mutex_lock(&g_mu);
-            handle_record(ptr + pos, rl);
+            handle_record(rec, rl, sim);
             pthread_mutex_unlock(&g_mu);
             if (rl > DIAG_Q_SLOT) {
                 pthread_mutex_lock(&g_dq_mu);
@@ -5084,18 +6481,72 @@ static void on_log(unsigned char *ptr, int len) {
                 pthread_mutex_unlock(&g_dq_mu);
             }
         } else {
+            /* log record = len(2) code(2) ts(8) body; route by code priority. */
+            uint16_t code = rd16(rec + 2);
             pthread_mutex_lock(&g_dq_mu);
-            diag_q_push(&g_dq, ptr + pos, (uint16_t)rl);
+            if (diag_code_lane(code) == DIAG_LANE_COALESCE)
+                diag_latest_push(&g_latest, code, rec, (uint16_t)rl, (uint8_t)sim);
+            else {
+                struct diag_queue *q = diag_code_lane(code) == DIAG_LANE_LOW ? &g_dq_lo : &g_dq;
+                diag_q_push(q, rec, (uint16_t)rl, (uint8_t)sim);
+            }
             pthread_cond_signal(&g_dq_cv);
             pthread_mutex_unlock(&g_dq_mu);
         }
-        pos += rl;
     }
-    if (pos != len) atomic_fetch_add_explicit(&g_dci_bad_frames, 1, memory_order_relaxed);
+    if (parsed < 0) atomic_fetch_add_explicit(&g_dci_bad_frames, 1, memory_order_relaxed);
 }
 static void on_event(unsigned char *data, int len) {
-    (void)data;
-    (void)len;
+    atomic_fetch_add_explicit(&g_event_callbacks, 1, memory_order_relaxed);
+    if (!atomic_load_explicit(&g_events_enabled, memory_order_relaxed)) return;
+    if (!data || len < 2) {
+        atomic_fetch_add_explicit(&g_event_bad_frames, 1, memory_order_relaxed);
+        return;
+    }
+
+    int pos = 0;
+    struct diag_event_view event;
+    for (;;) {
+        int parsed = diag_event_next(data, len, &pos, &event);
+        if (parsed == 0) break;
+        if (parsed < 0) {
+            atomic_fetch_add_explicit(&g_event_bad_frames, 1, memory_order_relaxed);
+            static int warned;
+            pthread_mutex_lock(&g_mu);
+            if (warned++ < 3) {
+                struct jb j;
+                jb_init(&j, "unknown_layout");
+                jb_add(&j, ",\"code\":\"event\",\"ver\":\"0\",\"len\":%d,\"why\":\"event framing\"", len);
+                jb_hex(&j, "head", data, len, 32);
+                jb_emit(&j);
+            }
+            pthread_mutex_unlock(&g_mu);
+            return;
+        }
+    }
+
+    pos = 0;
+    pthread_mutex_lock(&g_mu);
+    while (diag_event_next(data, len, &pos, &event) > 0) {
+        atomic_fetch_add_explicit(&g_event_packets, 1, memory_order_relaxed);
+        const char *name = diag_event_name(event.id);
+        const char *rat = diag_event_rat(event.id);
+        struct jb j;
+        jb_init(&j, "event");
+        if (event.extended) {
+            atomic_fetch_add_explicit(&g_event_extended, 1, memory_order_relaxed);
+            jb_add(&j, ",\"dci_extended\":true,\"subscription_id\":%u,\"sim\":%u,\"dci_source\":\"%s\"",
+                   event.subscription, event.sim, event.sim ? "tagged" : "unsupported");
+            if (!event.sim) atomic_fetch_add_explicit(&g_event_unknown_subscription, 1, memory_order_relaxed);
+        } else jb_subscription(&j, DIAG_SIM_UNKNOWN);
+        jb_add(&j, ",\"rat\":\"%s\",\"event\":\"%s\",\"msg\":\"%s\",\"display_msg\":\"%s\""
+                   ",\"src\":\"EVENT\",\"event_id\":%u,\"payload_len\":%u"
+                   ",\"time_raw\":%llu,\"time_bytes\":%u",
+               rat[0] ? rat : "EVENT", name, name, name, event.id, event.payload_len,
+               (unsigned long long)event.time_raw, event.time_bytes);
+        jb_emit(&j);
+    }
+    pthread_mutex_unlock(&g_mu);
 }
 
 static void emit_serving_locked(const struct serving *s) {
@@ -5103,6 +6554,7 @@ static void emit_serving_locked(const struct serving *s) {
     const int64_t now = mono_ms();
     if (!s->t_seen || now - s->t_seen > 20000) return;
     struct jb j; jb_init(&j, "serving");
+    jb_subscription(&j, g_cur_sim);
     jb_add(&j, ",\"rat\":\"%s\",\"pci\":%d,\"seen_age_ms\":%lld", s->rat, s->pci,
            (long long)(now - s->t_seen));
     if (s->arfcn >= 0) jb_add(&j, ",\"arfcn\":%ld", s->arfcn);
@@ -5116,6 +6568,15 @@ static void emit_serving_locked(const struct serving *s) {
     if (s->t_meas && now - (s->t_sinr ? s->t_sinr : s->t_meas) <= 15000) {
         jb_f(&j, "sinr", s->sinr);
         if (s->sinr_src[0] && s->sinr > NA_F + 1) jb_add(&j, ",\"sinr_src\":\"%s\"", s->sinr_src);
+        if (s->sinr > NA_F + 1 && s->sinr_agg[0]) jb_add(&j, ",\"sinr_agg\":\"%s\"", s->sinr_agg);
+        if (s->sinr > NA_F + 1) {
+            for (int rx = 0; rx < 4; rx++) {
+                if (!(s->sinr_rx_mask & (1 << rx))) continue;
+                char key[16];
+                snprintf(key, sizeof(key), "sinr_rx%d", rx);
+                jb_f(&j, key, s->sinr_rx[rx]);
+            }
+        }
     }
     if (s->tac >= 0) jb_add(&j, ",\"tac\":%ld", s->tac);
     if (s->cid) jb_add(&j, ",\"cid\":%llu", s->cid);
@@ -5125,11 +6586,76 @@ static void emit_serving_locked(const struct serving *s) {
 
 static int64_t g_start_mono;
 
+/* Snapshot-loop stall accounting. A 2026-11-28 export showed the periodic
+ * "status" line missing for up to 754 s while other records still arrived;
+ * these two values name the slow step (lock wait vs QMDL flush) on the next
+ * status line so the stall is measurable instead of inferred. */
+static long long g_snap_lock_ms, g_snap_qmdl_ms;
+
 struct dci_mask_result { int count, batch_rc, accepted; };
 static struct dci_mask_result g_base_mask, g_details_mask;
 static int g_dci_init_rc = -1, g_dci_init_errno;
+static int g_dci_setver_rc = -1;   /* diag_dci_set_version(1) result: -1 not queried */
 static int g_dci_client_rc = -1, g_dci_support_rc = -1, g_dci_stream_rc = -1, g_dci_stream_per_client;
+static int g_dci_client_id = -1, g_dci_support_mask = -1;
+static int g_diag_lifecycle_rc = -999;
+static int g_diag_router_restart_rc = -999;
 static int g_live_details_before_first_packet;
+static atomic_int g_diag_recovery_attempts = ATOMIC_VAR_INIT(0);
+static atomic_int g_diag_recovery_last_rc = ATOMIC_VAR_INIT(-2);
+static atomic_llong g_diag_recovery_last_ms = ATOMIC_VAR_INIT(0);
+static atomic_llong g_diag_recovery_silent_ms = ATOMIC_VAR_INIT(0);
+static atomic_ulong g_diag_recovery_callbacks = ATOMIC_VAR_INIT(0);
+
+static int g_dci_notice_pipe[2] = {-1, -1}, g_dci_notice_rc = -1;
+static atomic_int g_dci_notice_overflow = ATOMIC_VAR_INIT(0);
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handler requires lock-free atomics");
+static atomic_int g_dci_channel = ATOMIC_VAR_INIT(DIAG_CHANNEL_UNKNOWN);
+static atomic_uint g_dci_channel_generation = ATOMIC_VAR_INIT(0);
+static atomic_llong g_dci_closed_at = ATOMIC_VAR_INIT(0);
+/* Notice accounting is owned by the control loop, which also emits status. */
+static unsigned long g_dci_notices, g_dci_notice_overflows;
+static unsigned long g_dci_opens, g_dci_closes;
+static uint32_t g_dci_last_notice;
+static int64_t g_dci_notice_at;
+static int g_dci_reopen_pending;
+static atomic_uint g_live_requested = ATOMIC_VAR_INIT(0);
+
+enum dci_health_reason {
+    DCI_HEALTH_START = 1, DCI_HEALTH_PERIODIC = 2, DCI_HEALTH_CHANNEL = 4,
+    DCI_HEALTH_BEFORE_RECOVERY = 8, DCI_HEALTH_AFTER_RECOVERY = 16
+};
+static struct {
+    struct diag_dci_health counters;
+    unsigned long queries, failures;
+    int available, rc, valid;
+    unsigned generation, reason_flags;
+    int64_t sampled_at, finished_at, duration_ms;
+} g_health = {.rc = -1};
+static atomic_llong g_health_query_at = ATOMIC_VAR_INIT(0);
+
+static const char *dci_channel_name(int state) {
+    return state == DIAG_CHANNEL_OPEN ? "open" : state == DIAG_CHANNEL_CLOSED ? "closed" : "unknown";
+}
+
+static void dci_health_status_locked(struct jb *j, int64_t now) {
+    jb_add(j, ",\"dci_health\":{\"available\":%s,\"rc\":%d,\"queries\":%lu,\"failures\":%lu",
+           g_health.available ? "true" : "false", g_health.rc, g_health.queries, g_health.failures);
+    if (g_health.finished_at)
+        jb_add(j, ",\"query_age_ms\":%lld,\"duration_ms\":%lld,\"reason_flags\":%u",
+               (long long)(now - g_health.finished_at), (long long)g_health.duration_ms, g_health.reason_flags);
+    int64_t query_at = atomic_load(&g_health_query_at);
+    if (query_at) jb_add(j, ",\"inflight_ms\":%lld", (long long)(now - query_at));
+    if (g_health.valid)
+        jb_add(j, ",\"sample_age_ms\":%lld,\"log_dropped\":%u,\"event_dropped\":%u"
+                  ",\"log_received\":%u,\"event_received\":%u",
+               (long long)(now - g_health.sampled_at), g_health.counters.log_dropped,
+               g_health.counters.event_dropped, g_health.counters.log_received, g_health.counters.event_received);
+    jb_add(j, "}");
+    if (g_health.valid)
+        jb_add(j, ",\"dci_router_log_drops\":%u,\"dci_router_event_drops\":%u",
+               g_health.counters.log_dropped, g_health.counters.event_dropped);
+}
 
 static void emit_status_locked(const char *state, int rc) {
     struct jb j; jb_init(&j, "status");
@@ -5139,14 +6665,37 @@ static void emit_status_locked(const char *state, int rc) {
     jb_add(&j, ",\"dci_callbacks\":%lu,\"dci_bad_frames\":%lu",
            atomic_load_explicit(&g_dci_callbacks, memory_order_relaxed),
            atomic_load_explicit(&g_dci_bad_frames, memory_order_relaxed));
+    jb_add(&j, ",\"output_write_ms\":%lld,\"output_write_max_ms\":%lld,\"output_write_over_16ms\":%lu",
+           (long long)g_output_write_ms, (long long)g_output_write_max_ms, g_output_slow_writes);
     if (g_dci_init_rc >= 0) jb_i(&j, "dci_init_rc", g_dci_init_rc);
     if (g_dci_init_errno) jb_i(&j, "dci_init_errno", g_dci_init_errno);
+    if (g_diag_lifecycle_rc != -999) jb_i(&j, "diag_lifecycle_rc", g_diag_lifecycle_rc);
+    if (g_diag_router_restart_rc != -999) jb_i(&j, "diag_router_restart_rc", g_diag_router_restart_rc);
     if (g_dci_client_rc >= 0) jb_i(&j, "dci_client_rc", g_dci_client_rc);
+    if (g_dci_client_id >= 0) jb_i(&j, "dci_client_id", g_dci_client_id);
     if (g_dci_support_rc >= 0) jb_i(&j, "dci_support_rc", g_dci_support_rc);
+    if (g_dci_support_mask >= 0) jb_i(&j, "dci_support_mask", g_dci_support_mask);
+    jb_add(&j, ",\"dci_notify_rc\":%d,\"dci_channel\":\"%s\",\"dci_channel_notices\":%lu"
+               ",\"dci_channel_opens\":%lu,\"dci_channel_closes\":%lu,\"dci_notice_overflows\":%lu",
+           g_dci_notice_rc, dci_channel_name(atomic_load(&g_dci_channel)), g_dci_notices,
+           g_dci_opens, g_dci_closes, g_dci_notice_overflows);
+    if (g_dci_notice_at)
+        jb_add(&j, ",\"dci_last_notice\":%u,\"dci_notice_age_ms\":%lld",
+               g_dci_last_notice, (long long)(now - g_dci_notice_at));
+    dci_health_status_locked(&j, now);
     if (g_dci_stream_rc >= 0) {
         jb_i(&j, "dci_stream_rc", g_dci_stream_rc);
         jb_add(&j, ",\"dci_stream_per_client\":%s", g_dci_stream_per_client ? "true" : "false");
     }
+    if (g_dci_setver_rc != -1) {
+        jb_add(&j, ",\"dci_sim_tags\":%s,\"dci_setver_rc\":%d,\"dci_sim1_pkts\":%lu,\"dci_sim2_pkts\":%lu",
+               g_sim_tags && atomic_load_explicit(&g_sim_tagged_logs, memory_order_relaxed) > 0 ? "true" : "false",
+               g_dci_setver_rc, g_sim_pkts[0], g_sim_pkts[1]);
+    }
+    jb_add(&j, ",\"dci_untagged_logs\":%lu,\"dci_unsupported_subscription_logs\":%lu,\"dci_unknown_pkts\":%lu",
+           atomic_load_explicit(&g_sim_untagged_logs, memory_order_relaxed),
+           atomic_load_explicit(&g_sim_unsupported_logs, memory_order_relaxed),
+           g_sim_pkts[DIAG_SIM_UNKNOWN]);
     if (g_base_mask.count)
         jb_add(&j, ",\"dci_base_mask\":{\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d}",
                g_base_mask.count, g_base_mask.batch_rc, g_base_mask.accepted);
@@ -5154,12 +6703,59 @@ static void emit_status_locked(const char *state, int rc) {
         jb_add(&j, ",\"dci_details_mask\":{\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d,\"before_first_packet\":%s}",
                g_details_mask.count, g_details_mask.batch_rc, g_details_mask.accepted,
                g_live_details_before_first_packet ? "true" : "false");
+    if (g_event_subscribe_rc != -1) {
+        jb_add(&j, ",\"events_enabled\":%s,\"event_subscribe_rc\":%d"
+                   ",\"event_accepted\":%d,\"event_partial\":%s"
+                   ",\"event_callbacks\":%lu,\"event_packets\":%lu,\"event_bad_frames\":%lu",
+               atomic_load_explicit(&g_events_enabled, memory_order_relaxed) ? "true" : "false",
+               g_event_subscribe_rc, g_events_accepted,
+               g_events_partial ? "true" : "false",
+               atomic_load_explicit(&g_event_callbacks, memory_order_relaxed),
+               atomic_load_explicit(&g_event_packets, memory_order_relaxed),
+               atomic_load_explicit(&g_event_bad_frames, memory_order_relaxed));
+        jb_add(&j, ",\"event_extended\":%lu,\"event_unknown_subscription\":%lu",
+               atomic_load_explicit(&g_event_extended, memory_order_relaxed),
+               atomic_load_explicit(&g_event_unknown_subscription, memory_order_relaxed));
+    }
+    int recovery_attempts = atomic_load_explicit(&g_diag_recovery_attempts, memory_order_relaxed);
+    int recovery_rc = atomic_load_explicit(&g_diag_recovery_last_rc, memory_order_relaxed);
+    int64_t recovery_last_ms = atomic_load_explicit(&g_diag_recovery_last_ms, memory_order_relaxed);
+    if (recovery_attempts) jb_i(&j, "diag_recovery_attempts", recovery_attempts);
+    if (recovery_rc != -2) jb_i(&j, "diag_recovery_last_rc", recovery_rc);
+    if (recovery_last_ms) jb_i(&j, "diag_recovery_age_s", (now - recovery_last_ms) / 1000);
     jb_add(&j, ",\"decode_queued\":%u,\"decode_dropped\":%lu,\"decode_high_water\":%u,\"decode_oversized\":%lu",
-           diag_q_count(&g_dq), g_dq.stats.dropped, g_dq.stats.high_water, g_dq.stats.oversized);
-    jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d",
-           g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts);
+           diag_q_count(&g_dq) + diag_q_count(&g_dq_lo) + diag_latest_count(&g_latest),
+           g_dq.stats.dropped + g_dq_lo.stats.dropped,
+           g_dq.stats.high_water > g_dq_lo.stats.high_water ? g_dq.stats.high_water : g_dq_lo.stats.high_water,
+           g_dq.stats.oversized);
+    jb_add(&j, ",\"decode_queued_hi\":%u,\"decode_queued_lo\":%u,\"decode_dropped_hi\":%lu,\"decode_dropped_lo\":%lu",
+           diag_q_count(&g_dq), diag_q_count(&g_dq_lo),
+           g_dq.stats.dropped, g_dq_lo.stats.dropped);
+    jb_add(&j, ",\"decode_epoch_dropped\":%lu,\"decode_coalesced\":%lu",
+           g_dq_lo.stats.epoch_dropped + g_latest.epoch_dropped, g_latest.superseded);
+    jb_add(&j, ",\"logcat_alive\":%d,\"logcat_fmt\":%s,\"logcat_sip\":%lu,\"logcat_rcs_skipped\":%lu,\"diag_ims_pkts\":%d,"
+               "\"pcap_pkts\":%lu,\"pcap_sip\":%lu,\"pcap_ip_pkts\":%lu,\"pcap_ip4\":%lu,\"pcap_ip6\":%lu,"
+               "\"pcap_udp\":%lu,\"pcap_tcp\":%lu,\"pcap_esp\":%lu,\"pcap_esp4\":%lu,\"pcap_esp6\":%lu,"
+               "\"pcap_esp_null\":%lu,\"pcap_sip_offport\":%lu",
+           g_lc_alive, g_lc_fmt ? "true" : "false", g_lc_sip, g_lc_rcs, g_diag_ims_pkts,
+           g_pcap_snap.pkts, g_pcap_snap.sip, g_pcap_snap.ip, g_pcap_snap.ip4, g_pcap_snap.ip6,
+           g_pcap_snap.udp, g_pcap_snap.tcp, g_pcap_snap.esp, g_pcap_snap.esp4, g_pcap_snap.esp6,
+           g_pcap_snap.esp_null, g_pcap_snap.sip_offport);
+    if (g_pcap_snap.ip) {
+        char ports[200];
+        int pn = 0;
+        for (int i = 0; i < 8; i++) {
+            if (!g_pcap_snap.ports[i].n) continue;
+            pn += snprintf(ports + pn, sizeof(ports) - (size_t)pn, "%s%d:%lu",
+                           pn ? "," : "", g_pcap_snap.ports[i].port, g_pcap_snap.ports[i].n);
+            if (pn >= (int)sizeof(ports) - 40) break;
+        }
+        if (pn) jb_add(&j, ",\"pcap_ports\":\"%s\"", ports);
+    }
     if (g_last_pkt_mono) jb_add(&j, ",\"last_pkt_age_s\":%lld",
                                 (long long)((mono_ms() - g_last_pkt_mono) / 1000));
+    if (g_snap_lock_ms > 0) jb_add(&j, ",\"snap_lock_ms\":%lld", g_snap_lock_ms);
+    if (g_snap_qmdl_ms > 0) jb_add(&j, ",\"snap_qmdl_ms\":%lld", g_snap_qmdl_ms);
     if (g_nr_ca_subscribe_attempted) jb_i(&j, "b9a7_subscribe_rc", g_nr_ca_subscribe_rc);
     jb_add(&j, ",\"log_counts\":{");
     const char *separator = "";
@@ -5199,13 +6795,164 @@ typedef int (*fn_rel_client)(int *);
 typedef int (*fn_reg_stream)(void (*)(unsigned char *, int), void (*)(unsigned char *, int));
 typedef int (*fn_reg_stream_proc)(int, void (*)(unsigned char *, int), void (*)(unsigned char *, int));
 typedef int (*fn_log_cfg)(int, int, uint16_t *, int);
+typedef int (*fn_event_cfg)(int, int, int *, int);
 typedef int (*fn_support)(int, uint16_t *);
+typedef int (*fn_set_version)(int, int);
+typedef int (*fn_health)(int, struct diag_dci_health *, int);
 #define DCI_OK 1001
 
 static void *g_lib;
 static fn_init p_init; static fn_deinit p_deinit; static fn_reg_client p_reg; static fn_rel_client p_rel;
-static fn_reg_stream p_stream; static fn_reg_stream_proc p_stream_proc; static fn_log_cfg p_logcfg; static fn_support p_support;
+static fn_set_version p_setver;
+static fn_reg_stream p_stream; static fn_reg_stream_proc p_stream_proc; static fn_log_cfg p_logcfg;
+static fn_event_cfg p_eventcfg; static fn_support p_support;
+static fn_health p_health;
 static int g_client = -1, g_inited, g_enabled_count, g_neighbor_probes_enabled;
+static const int k_event_codes[] = {
+    417, 418, 557, 558,
+    1607, 1608, 1612, 1613, 1807, 1808, 2201,
+    1721, 1741, 1742, 1820,
+    3189, 3243, 3270, 3271, 3272, 3274, 3275, 3279, 3281,
+};
+#define N_EVENT_CODES ((int)(sizeof(k_event_codes) / sizeof(k_event_codes[0])))
+
+/* No logging, mutexes or vendor calls in signal context. A single <= PIPE_BUF
+ * write preserves ordering across threads. Overflow invalidates the cached
+ * state in the control loop instead of leaving it permanently CLOSED. */
+static void dci_channel_signal(int signo, siginfo_t *info, void *context) {
+    (void)signo;
+    (void)context;
+    int saved = errno;
+    if (info && info->si_code != SI_USER && info->si_code != SI_TKILL) {
+        uint32_t notice = (uint32_t)info->si_int;
+        if (notice & (DIAG_DCI_STATUS_OPEN | DIAG_DCI_STATUS_CLOSED)) {
+            if (write(g_dci_notice_pipe[1], &notice, sizeof notice) != sizeof notice)
+                atomic_store_explicit(&g_dci_notice_overflow, 1, memory_order_relaxed);
+        }
+    }
+    errno = saved;
+}
+
+static void dci_start_notifications(void) {
+    if (pipe2(g_dci_notice_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        g_dci_notice_rc = -errno;
+        return;
+    }
+    struct sigaction action = {.sa_sigaction = dci_channel_signal, .sa_flags = SA_SIGINFO};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCONT, &action, NULL) != 0) {
+        g_dci_notice_rc = -errno;
+        close(g_dci_notice_pipe[0]);
+        close(g_dci_notice_pipe[1]);
+        g_dci_notice_pipe[0] = g_dci_notice_pipe[1] = -1;
+        return;
+    }
+    g_dci_notice_rc = 0;
+}
+
+static pthread_mutex_t g_health_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_health_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t g_health_thread;
+static int g_health_started, g_health_exit;
+static unsigned g_health_pending;
+
+static void dci_health_request(unsigned reason) {
+    if (!g_health_started) return;
+    pthread_mutex_lock(&g_health_mu);
+    g_health_pending |= reason;
+    pthread_cond_signal(&g_health_cond);
+    pthread_mutex_unlock(&g_health_mu);
+}
+
+static void *dci_health_worker(void *unused) {
+    (void)unused;
+    int64_t previous_query = 0;
+    pthread_mutex_lock(&g_health_mu);
+    while (!g_health_exit) {
+        while (!g_health_exit && !g_health_pending) pthread_cond_wait(&g_health_cond, &g_health_mu);
+        if (g_health_exit) break;
+        int64_t remaining = previous_query ? 5000 - (mono_ms() - previous_query) : 0;
+        if (remaining > 0) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += remaining / 1000;
+            until.tv_nsec += (remaining % 1000) * 1000000;
+            if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&g_health_cond, &g_health_mu, &until);
+            continue;
+        }
+        unsigned reasons = g_health_pending;
+        g_health_pending = 0;
+        pthread_mutex_unlock(&g_health_mu);
+        struct diag_dci_health sample = {0};
+        int64_t started = mono_ms();
+        previous_query = started;
+        unsigned generation = atomic_load(&g_dci_channel_generation);
+        atomic_store(&g_health_query_at, started);
+        /* Peripheral zero is MPSS on the local processor, not the SIM number.
+         * This optional vendor call can block; it owns no collector locks and
+         * has its own worker so subscriptions, heartbeats and stop ACKs run. */
+        int rc = p_health(g_client, &sample, 0);
+        int64_t finished = mono_ms();
+        atomic_store(&g_health_query_at, 0);
+        pthread_mutex_lock(&g_mu);
+        struct diag_dci_health delta = {0};
+        int continuous = g_health.valid && generation == g_health.generation &&
+            generation == atomic_load(&g_dci_channel_generation) &&
+            diag_dci_health_delta(&g_health.counters, &sample, &delta);
+        struct jb j;
+        jb_init(&j, "dci_health");
+        jb_add(&j, ",\"rc\":%d,\"reason_flags\":%u,\"peripheral\":0,\"reset_requested\":false"
+                   ",\"duration_ms\":%lld,\"channel_generation\":%u",
+               rc, reasons, (long long)(finished - started), generation);
+        g_health.queries++;
+        g_health.rc = rc;
+        g_health.reason_flags = reasons;
+        g_health.finished_at = finished;
+        g_health.duration_ms = finished - started;
+        if (rc == DCI_OK) {
+            jb_add(&j, ",\"log_dropped\":%u,\"event_dropped\":%u,\"log_received\":%u,\"event_received\":%u",
+                   sample.log_dropped, sample.event_dropped, sample.log_received, sample.event_received);
+            jb_add(&j, ",\"delta_valid\":%s", continuous ? "true" : "false");
+            if (continuous)
+                jb_add(&j, ",\"log_drop_delta\":%u,\"event_drop_delta\":%u"
+                           ",\"log_receive_delta\":%u,\"event_receive_delta\":%u",
+                       delta.log_dropped, delta.event_dropped, delta.log_received, delta.event_received);
+            g_health.counters = sample;
+            g_health.generation = generation;
+            g_health.sampled_at = finished;
+            g_health.valid = 1;
+        } else {
+            g_health.failures++;
+            /* Keep the last successful counters and their age for diagnosis. */
+        }
+        jb_emit(&j);
+        pthread_mutex_unlock(&g_mu);
+        pthread_mutex_lock(&g_health_mu);
+    }
+    pthread_mutex_unlock(&g_health_mu);
+    return NULL;
+}
+
+static void dci_health_start(void) {
+    if (!p_health || g_client < 0 || g_health_started) return;
+    int rc = pthread_create(&g_health_thread, NULL, dci_health_worker, NULL);
+    if (rc) { elog("DCI health worker unavailable (%d)", rc); return; }
+    g_health_started = 1;
+    dci_health_request(DCI_HEALTH_START);
+}
+
+static void dci_health_stop(void) {
+    if (!g_health_started) return;
+    pthread_mutex_lock(&g_health_mu);
+    g_health_exit = 1;
+    pthread_cond_signal(&g_health_cond);
+    pthread_mutex_unlock(&g_health_mu);
+    /* The process-wide shutdown alarm bounds a vendor call that never returns.
+     * Keep the client and library alive until the worker has stopped. */
+    pthread_join(g_health_thread, NULL);
+    g_health_started = 0;
+}
 
 static void record_subscriptions(const uint16_t *codes, int count, int result) {
     pthread_mutex_lock(&g_mu);
@@ -5237,8 +6984,87 @@ static int dci_enable_logs(uint16_t *codes, int count, struct dci_mask_result *s
     return accepted;
 }
 
+static void dci_enable_events(void) {
+    if (!p_eventcfg) {
+        g_event_subscribe_rc = -2;
+        return;
+    }
+    if (g_client < 0) return;
+    int rc = p_eventcfg(g_client, 1, (int *)k_event_codes, N_EVENT_CODES);
+    int accepted = rc == DCI_OK ? N_EVENT_CODES : 0;
+    if (rc != DCI_OK) {
+        for (int i = 0; i < N_EVENT_CODES; i++) {
+            int event_id = k_event_codes[i];
+            int item_rc = p_eventcfg(g_client, 1, &event_id, 1);
+            if (item_rc == DCI_OK) accepted++;
+            else elog("event 0x%04X rejected (%d)", (unsigned)event_id, item_rc);
+        }
+    }
+    pthread_mutex_lock(&g_mu);
+    g_event_subscribe_rc = rc;
+    g_events_accepted = accepted;
+    g_events_partial = accepted > 0 && accepted < N_EVENT_CODES;
+    atomic_store_explicit(&g_events_enabled, accepted > 0, memory_order_relaxed);
+    pthread_mutex_unlock(&g_mu);
+    elog("diag_event_stream_config(ENABLE, %d events) -> %d; accepted %d", N_EVENT_CODES, rc, accepted);
+}
+
+/*
+ * A crashed DCI client can leave diag-router's mask state behind even though
+ * a fresh libdiag client still registers successfully. The router's two
+ * lifecycle messages clear that stale state without restarting the device.
+ */
+static int diag_router_lifecycle_reset(void) {
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -errno;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        rc = poll(&pfd, 1, 500);
+        if (rc > 0) {
+            int error = 0;
+            socklen_t error_len = sizeof(error);
+            int get_rc = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_len);
+            if (get_rc == 0 && error == 0) {
+                rc = 0;
+            } else {
+                if (get_rc == 0) errno = error;
+                rc = -1;
+            }
+        } else {
+            if (rc == 0) errno = ETIMEDOUT;
+            rc = -1;
+        }
+    }
+    if (rc != 0) {
+        int saved = errno;
+        close(fd);
+        return -saved;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    static const uint8_t clear_masks[] = { 0x28, 0x00, 0x00, 0x00 };
+    static const uint8_t lifecycle[] = { 0x33, 0x00, 0x00, 0x00 };
+    ssize_t cleared = write(fd, clear_masks, sizeof(clear_masks));
+    ssize_t marked = write(fd, lifecycle, sizeof(lifecycle));
+    int saved = errno;
+    close(fd);
+    if (cleared != (ssize_t)sizeof(clear_masks) || marked != (ssize_t)sizeof(lifecycle)) {
+        return -(saved ? saved : EIO);
+    }
+    return 0;
+}
+
 static int dci_start(void) {
+    dci_start_notifications();
     const char *paths[] = { "/vendor/lib64/libdiag.so", "libdiag.so", "/system/vendor/lib64/libdiag.so", NULL };
+    g_diag_lifecycle_rc = diag_router_lifecycle_reset();
+    elog("diag-router lifecycle reset -> %d", g_diag_lifecycle_rc);
     for (int i = 0; paths[i] && !g_lib; i++) {
         g_lib = dlopen(paths[i], RTLD_NOW | RTLD_GLOBAL);
         if (g_lib) elog("dlopen %s ok", paths[i]);
@@ -5252,7 +7078,11 @@ static int dci_start(void) {
     p_stream = (fn_reg_stream)dlsym(g_lib, "diag_register_dci_stream");
     p_stream_proc = (fn_reg_stream_proc)dlsym(g_lib, "diag_register_dci_stream_proc");
     p_logcfg = (fn_log_cfg)dlsym(g_lib, "diag_log_stream_config");
+    p_eventcfg = (fn_event_cfg)dlsym(g_lib, "diag_event_stream_config");
     p_support = (fn_support)dlsym(g_lib, "diag_get_dci_support_list_proc");
+    p_setver = (fn_set_version)dlsym(g_lib, "diag_dci_set_version");
+    p_health = (fn_health)dlsym(g_lib, "diag_get_health_stats_proc");
+    g_health.available = p_health != NULL;
     if (!p_init || !p_deinit || !p_reg || !p_rel || !p_logcfg || (!p_stream && !p_stream_proc)) { elog("required libdiag symbols missing"); return 3; }
     errno = 0;
     g_dci_init_rc = p_init(NULL);
@@ -5268,10 +7098,23 @@ static int dci_start(void) {
     elog("diag_register_dci_client -> %d client=%d", r, cid);
     if (r != DCI_OK) return 5;
     g_client = cid;
+    g_dci_client_id = cid;
+    /* The extended header names each log's subscription (dual SIM). Older
+       routers/libdiag refuse it; the collector then stays single-stream. */
+    if (p_setver) {
+        int sv = g_dci_setver_rc = p_setver(cid, 1);
+        g_sim_tags = sv == DCI_OK;
+        elog("diag_dci_set_version(1) -> %d%s", sv, g_sim_tags ? " (per-SIM tags)" : "");
+    } else {
+        elog("diag_dci_set_version missing; single-stream SIM 1");
+    }
     if (p_support) {
         uint16_t support = 0;
         int rc = g_dci_support_rc = p_support(g_proc, &support);
-        if (rc == DCI_OK) elog("dci support list -> %d mask=0x%04x", rc, support);
+        if (rc == DCI_OK) {
+            g_dci_support_mask = support;
+            elog("dci support list -> %d mask=0x%04x", rc, support);
+        }
         else elog("dci support list unavailable -> %d", rc);
     }
     g_dci_stream_per_client = p_stream_proc != NULL;
@@ -5279,7 +7122,8 @@ static int dci_start(void) {
     elog("register dci stream -> %d", r);
     if (r != DCI_OK) return 6;
     g_enabled_count = N_LIVE_BASE;
-    return dci_enable_logs(g_codes, N_LIVE_BASE, &g_base_mask) ? 0 : 6;
+    if (!dci_enable_logs(g_codes, N_LIVE_BASE, &g_base_mask)) return 6;
+    return 0;
 }
 
 static void dci_enable_optional_live(void) {
@@ -5294,20 +7138,149 @@ static void dci_enable_optional_live(void) {
     elog("optional live B9A7 subscription -> %d", ca_rc);
 }
 
-enum live_mask_action { LIVE_MASK_NONE = 0, LIVE_MASK_ADD_DETAILS = 1, LIVE_MASK_ADD_OPTIONAL = 2 };
+enum live_mask_action {
+    LIVE_MASK_NONE = 0,
+    LIVE_MASK_ADD_DETAILS = 1,
+    LIVE_MASK_ADD_OPTIONAL = 2,
+    LIVE_MASK_RECOVER = 4,
+    LIVE_MASK_REOPEN = 8,
+};
 
 static unsigned live_mask_actions(int64_t elapsed_ms, unsigned long packets, unsigned requested) {
-    unsigned ready = packets ? LIVE_MASK_ADD_DETAILS | LIVE_MASK_ADD_OPTIONAL :
-            elapsed_ms >= 10000 ? LIVE_MASK_ADD_DETAILS : LIVE_MASK_NONE;
+    (void)elapsed_ms;
+    unsigned ready = packets ? LIVE_MASK_ADD_DETAILS | LIVE_MASK_ADD_OPTIONAL : LIVE_MASK_NONE;
     return ready & ~requested;
 }
 
 static void dci_enable_live_details(void) {
     g_enabled_count = N_DEFAULT;
     dci_enable_logs(g_codes + N_LIVE_BASE, N_DEFAULT - N_LIVE_BASE, &g_details_mask);
+    if (!g_stop) dci_enable_events();
+}
+
+/* Called only by the mask worker. Reopen restores this client's masks; it
+ * never restarts the shared router just because MPSS is coming back online. */
+static void dci_resubscribe_open(void) {
+    unsigned generation = atomic_load(&g_dci_channel_generation);
+    if (g_stop || atomic_load(&g_dci_channel) != DIAG_CHANNEL_OPEN) return;
+    uint16_t support = 0;
+    int support_rc = p_support ? p_support(g_proc, &support) : -2;
+    int stream_rc = -2, accepted = 0;
+    if (!g_stop && generation == atomic_load(&g_dci_channel_generation)) {
+        stream_rc = p_stream_proc ? p_stream_proc(g_client, on_log, on_event) : p_stream(on_log, on_event);
+        if (stream_rc == DCI_OK && !g_stop && generation == atomic_load(&g_dci_channel_generation))
+            accepted = dci_enable_logs(g_codes, N_LIVE_BASE, &g_base_mask);
+    }
+    unsigned wanted = atomic_load(&g_live_requested);
+    if (!g_stop && generation == atomic_load(&g_dci_channel_generation) && accepted) {
+        if (wanted & LIVE_MASK_ADD_DETAILS) dci_enable_live_details();
+        if (!g_stop && generation == atomic_load(&g_dci_channel_generation) &&
+            (wanted & LIVE_MASK_ADD_OPTIONAL)) dci_enable_optional_live();
+    }
+    pthread_mutex_lock(&g_mu);
+    g_dci_support_rc = support_rc;
+    if (support_rc == DCI_OK) g_dci_support_mask = support;
+    if (stream_rc != -2) g_dci_stream_rc = stream_rc;
+    struct jb j;
+    jb_init(&j, "dci_channel");
+    jb_add(&j, ",\"action\":\"resubscribe\",\"generation\":%u,\"support_rc\":%d,\"support_mask\":%u"
+               ",\"stream_rc\":%d,\"base_accepted\":%d,\"superseded\":%s",
+           generation, support_rc, support, stream_rc, accepted,
+           generation != atomic_load(&g_dci_channel_generation) ? "true" : "false");
+    jb_emit(&j);
+    pthread_mutex_unlock(&g_mu);
+}
+
+static int run_diag_router_restart_command(const char *service) {
+    pid_t pid = fork();
+    if (pid < 0) return -errno;
+    if (pid == 0) {
+        int null_fd = open("/dev/null", O_WRONLY);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDOUT_FILENO);
+            dup2(null_fd, STDERR_FILENO);
+            close(null_fd);
+        }
+        execl("/system/bin/setprop", "setprop", "ctl.restart", service, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) return -errno;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -EIO;
+}
+
+static int restart_vendor_diag_router(void) {
+    const char *marker = "/data/local/tmp/.wireless-root-diag.router-restart";
+    struct stat info;
+    if (stat(marker, &info) == 0) {
+        time_t now = time(NULL);
+        if (info.st_mtime > 0 && now >= info.st_mtime && now - info.st_mtime < 45) return 1;
+    }
+    int rc = run_diag_router_restart_command("vendor.diag-router");
+    if (rc != 0) rc = run_diag_router_restart_command("diag-router");
+    if (rc == 0) {
+        int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            char stamp[32];
+            int len = snprintf(stamp, sizeof(stamp), "%lld\n", (long long)time(NULL));
+            if (len > 0) write(fd, stamp, (size_t)len);
+            close(fd);
+        }
+    }
+    return rc;
+}
+
+static void dci_resubscribe_base(int attempt) {
+    dci_health_request(DCI_HEALTH_BEFORE_RECOVERY);
+    if (attempt == 1 && atomic_load(&g_dci_channel) != DIAG_CHANNEL_CLOSED) {
+        g_diag_router_restart_rc = restart_vendor_diag_router();
+        elog("vendor.diag-router restart -> %d", g_diag_router_restart_rc);
+        if (g_diag_router_restart_rc == 0) {
+            pthread_mutex_lock(&g_mu);
+            emit_status_locked("restarting", 7);
+            pthread_mutex_unlock(&g_mu);
+            g_stop = 1;
+            return;
+        }
+    }
+    struct dci_mask_result result = {0};
+    int accepted = dci_enable_logs(g_codes, N_LIVE_BASE, &result);
+    int64_t now = mono_ms();
+    int64_t silent_ms = atomic_load_explicit(&g_diag_recovery_silent_ms, memory_order_relaxed);
+    unsigned long callbacks = atomic_load_explicit(&g_diag_recovery_callbacks, memory_order_relaxed);
+    atomic_store_explicit(&g_diag_recovery_last_rc, result.batch_rc, memory_order_relaxed);
+    atomic_store_explicit(&g_diag_recovery_last_ms, now, memory_order_relaxed);
+
+    pthread_mutex_lock(&g_mu);
+    struct jb j;
+    jb_init(&j, "diag_recovery");
+    jb_add(&j, ",\"reason\":\"no_diag_output\",\"attempt\":%d,\"silent_ms\":%lld,\"callbacks\":%lu"
+               ",\"channel\":\"%s\""
+               ",\"requested\":%d,\"batch_rc\":%d,\"accepted\":%d,\"result\":\"%s\""
+               ",\"event_subscribe_rc\":%d,\"event_accepted\":%d",
+           attempt, (long long)silent_ms, callbacks, dci_channel_name(atomic_load(&g_dci_channel)),
+           result.count, result.batch_rc, accepted,
+           accepted == result.count ? "ok" : accepted ? "partial" : "failed",
+           g_event_subscribe_rc, g_events_accepted);
+    jb_emit(&j);
+    pthread_mutex_unlock(&g_mu);
+    dci_health_request(DCI_HEALTH_AFTER_RECOVERY);
 }
 
 static void dci_stop(void) {
+    if (atomic_load_explicit(&g_events_enabled, memory_order_relaxed) && p_eventcfg && g_client >= 0) {
+        int disabled = 0;
+        for (int i = 0; i < N_EVENT_CODES; i++) {
+            int event_id = k_event_codes[i];
+            if (p_eventcfg(g_client, 0, &event_id, 1) == DCI_OK) disabled++;
+        }
+        elog("diag_event_stream_config(DISABLE) -> %d/%d", disabled, N_EVENT_CODES);
+        atomic_store_explicit(&g_events_enabled, 0, memory_order_relaxed);
+    }
     if (g_nr_ca_subscribe_attempted && g_nr_ca_subscribe_rc == DCI_OK && p_logcfg && g_client >= 0)
         p_logcfg(g_client, 0, &g_nr_ca_state_code, 1);
     if (g_neighbor_probes_enabled && p_logcfg && g_client >= 0)
@@ -5325,7 +7298,7 @@ static void dci_stop(void) {
 static pthread_mutex_t g_qmdl_mask_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_qmdl_mask_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_qmdl_mask_thread;
-static int g_qmdl_mask_started, g_qmdl_mask_wanted, g_qmdl_mask_exit;
+static int g_qmdl_mask_started, g_qmdl_mask_wanted, g_qmdl_mask_exit, g_live_mask_queued;
 static unsigned g_pending_live_mask;
 
 static void *qmdl_mask_worker(void *unused) {
@@ -5339,15 +7312,32 @@ static void *qmdl_mask_worker(void *unused) {
         if (enabled == g_qmdl_mask_wanted) {
             unsigned actions = g_pending_live_mask;
             g_pending_live_mask = LIVE_MASK_NONE;
+            g_live_mask_queued = 0;
             pthread_mutex_unlock(&g_qmdl_mask_mu);
-            if ((actions & LIVE_MASK_ADD_DETAILS) && !g_stop) dci_enable_live_details();
-            if ((actions & LIVE_MASK_ADD_OPTIONAL) && !g_stop) dci_enable_optional_live();
+            if ((actions & LIVE_MASK_REOPEN) && !g_stop) {
+                dci_resubscribe_open();
+                pthread_mutex_lock(&g_qmdl_mask_mu);
+                int recording = g_qmdl_mask_wanted;
+                pthread_mutex_unlock(&g_qmdl_mask_mu);
+                if (recording && !g_stop && atomic_load(&g_dci_channel) == DIAG_CHANNEL_OPEN)
+                    p_logcfg(g_client, 1, k_qmdl_codes, N_QMDL_CODES);
+            } else if (atomic_load(&g_dci_channel) != DIAG_CHANNEL_CLOSED) {
+                if ((actions & LIVE_MASK_ADD_DETAILS) && !g_stop) dci_enable_live_details();
+                if ((actions & LIVE_MASK_ADD_OPTIONAL) && !g_stop) dci_enable_optional_live();
+            }
+            if ((actions & LIVE_MASK_RECOVER) && !(actions & LIVE_MASK_REOPEN) && !g_stop &&
+                atomic_load(&g_dci_callbacks) == atomic_load(&g_diag_recovery_callbacks) &&
+                diag_channel_recovery_allowed(atomic_load(&g_dci_channel),
+                    atomic_load(&g_dci_closed_at), mono_ms()))
+                dci_resubscribe_base(atomic_fetch_add_explicit(
+                    &g_diag_recovery_attempts, 1, memory_order_relaxed) + 1);
             pthread_mutex_lock(&g_qmdl_mask_mu);
             continue;
         }
         enabled = g_qmdl_mask_wanted;
         pthread_mutex_unlock(&g_qmdl_mask_mu);
-        int result = p_logcfg(g_client, enabled, k_qmdl_codes, N_QMDL_CODES);
+        int result = atomic_load(&g_dci_channel) == DIAG_CHANNEL_CLOSED
+            ? DCI_OK : p_logcfg(g_client, enabled, k_qmdl_codes, N_QMDL_CODES);
         if (enabled && result != DCI_OK) {
             for (int i = 0; i < N_QMDL_CODES; i++) {
                 pthread_mutex_lock(&g_qmdl_mask_mu);
@@ -5374,7 +7364,14 @@ static int request_mask_work(int qmdl_enabled, unsigned live_actions) {
         g_qmdl_mask_started = 1;
     }
     pthread_mutex_lock(&g_qmdl_mask_mu);
-    if (live_actions != LIVE_MASK_NONE) g_pending_live_mask |= live_actions;
+    if (live_actions != LIVE_MASK_NONE) {
+        if (g_live_mask_queued) {
+            pthread_mutex_unlock(&g_qmdl_mask_mu);
+            return 0;
+        }
+        g_pending_live_mask |= live_actions;
+        g_live_mask_queued = 1;
+    }
     else g_qmdl_mask_wanted = qmdl_enabled;
     pthread_cond_signal(&g_qmdl_mask_cond);
     pthread_mutex_unlock(&g_qmdl_mask_mu);
@@ -5395,12 +7392,67 @@ static void qmdl_stop_mask_worker(void) {
     /* Client release removes any masks still enabled. */
 }
 
+/* Return true when a real modem state transition resets the silence window. */
+static int dci_drain_notifications(void) {
+    int changed = 0;
+    uint32_t notices[32];
+    pthread_mutex_lock(&g_mu);
+    for (int batch = 0; batch < 16 && g_dci_notice_pipe[0] >= 0; batch++) {
+        ssize_t bytes = read(g_dci_notice_pipe[0], notices, sizeof notices);
+        if (bytes < 0 && errno == EINTR) continue;
+        if (bytes <= 0) break;
+        for (unsigned i = 0; i < (unsigned)bytes / sizeof notices[0]; i++) {
+            uint32_t notice = notices[i];
+            int state = diag_dci_notice_state(notice);
+            g_dci_notices++;
+            g_dci_last_notice = notice;
+            g_dci_notice_at = mono_ms();
+            if (state == DIAG_CHANNEL_UNKNOWN || state == atomic_load(&g_dci_channel)) continue;
+            changed = 1;
+            atomic_store(&g_dci_channel, state);
+            unsigned generation = atomic_fetch_add(&g_dci_channel_generation, 1) + 1;
+            if (state == DIAG_CHANNEL_OPEN) {
+                g_dci_opens++;
+                g_dci_reopen_pending = 1;
+                atomic_store(&g_diag_recovery_attempts, 0);
+            } else {
+                g_dci_closes++;
+                g_dci_reopen_pending = 0;
+                atomic_store(&g_dci_closed_at, g_dci_notice_at);
+            }
+            struct jb j;
+            jb_init(&j, "dci_channel");
+            jb_add(&j, ",\"action\":\"notice\",\"channel\":\"%s\",\"notice\":%u"
+                       ",\"peripherals\":%u,\"generation\":%u",
+                   dci_channel_name(state), notice, notice & 0xffffu, generation);
+            jb_emit(&j);
+        }
+    }
+    if (atomic_exchange_explicit(&g_dci_notice_overflow, 0, memory_order_relaxed)) {
+        g_dci_notice_overflows++;
+        atomic_store(&g_dci_channel, DIAG_CHANNEL_UNKNOWN);
+        atomic_fetch_add(&g_dci_channel_generation, 1);
+        g_dci_reopen_pending = 0;
+        struct jb j;
+        jb_init(&j, "dci_channel");
+        jb_add(&j, ",\"action\":\"notice_overflow\",\"channel\":\"unknown\"");
+        jb_emit(&j);
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (changed) dci_health_request(DCI_HEALTH_CHANNEL);
+    return changed;
+}
+
 static void qmdl_start(const char *path) {
     if (!path || g_qmdl_fd >= 0) return;
+    const char *end = path;
+    while (*end) end++;
+    int raw = end - path >= 4 && end[-4] == '.' && end[-3] == 'd' && end[-2] == 'l' && end[-1] == 'f';
     pthread_mutex_lock(&g_mu);
     g_qmdl_packets = g_qmdl_bytes = 0;
     g_qmdl_pending_bytes = g_qmdl_pending_packets = 0;
     g_qmdl_limit = g_qmdl_error = 0;
+    g_qmdl_raw = raw;
     int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     struct stat info;
     if (fd < 0 || fstat(fd, &info) != 0) g_qmdl_error = errno;
@@ -5429,7 +7481,7 @@ static void qmdl_stop(int requested) {
 }
 
 int main(int argc, char **argv) {
-    const char *qmdl_path = argc == 2 ? argv[1] : NULL;
+    const char *record_dir = argc == 2 ? argv[1] : NULL;
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
     struct sigaction stop = { .sa_handler = on_sig };
@@ -5449,6 +7501,8 @@ int main(int argc, char **argv) {
     emit_status_locked("authorized", 0);
     emit_ims_provider("mediatek", "unsupported", "false", "no_backend");
     diag_q_init(&g_dq);
+    diag_q_init(&g_dq_lo);
+    diag_latest_init(&g_latest);
     if (pthread_create(&g_dq_th, NULL, decode_worker, NULL) == 0) g_dq_started = 1;
     alarm(12);
     int rc = dci_start();
@@ -5458,32 +7512,79 @@ int main(int argc, char **argv) {
     if (rc == 0) emit_ims_provider("qualcomm_diag", "subscribed", NULL, "");
     pthread_mutex_unlock(&g_mu);
     if (rc == 0 && !g_stop) logcat_start();
+    if (rc == 0 && !g_stop) pcap_start();
+    if (rc == 0 && !g_stop) dci_health_start();
     int64_t connected_at = mono_ms(), last_snapshot = connected_at;
+    int64_t last_health_request = connected_at;
+    int64_t last_diag_output = connected_at;
+    unsigned long last_diag_callbacks = atomic_load_explicit(&g_dci_callbacks, memory_order_relaxed);
     unsigned live_requested = LIVE_MASK_NONE;
     while (!g_stop && rc == 0) {
-        struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
-        int ready = poll(&input, 1, 250);
-        if (ready > 0 && (input.revents & POLLIN)) {
+        struct pollfd inputs[] = {
+            {.fd = STDIN_FILENO, .events = POLLIN},
+            {.fd = g_dci_notice_pipe[0], .events = POLLIN},
+        };
+        int ready = poll(inputs, 2, 250);
+        if (ready > 0 && (inputs[0].revents & POLLIN)) {
             char cmd[16];
             ssize_t n = read(STDIN_FILENO, cmd, sizeof(cmd));
             if (n <= 0) break;
             for (ssize_t i = 0; i < n; i++) {
-                if (cmd[i] == 'Q') qmdl_start(qmdl_path);
-                else if (cmd[i] == 'S') qmdl_stop(1);
+                if (cmd[i] == 'Q' || cmd[i] == 'D') {
+                    char path[1024];
+                    if (!record_dir || !record_dir[0]) continue;
+                    int n = snprintf(path, sizeof path, "%s/active.%s", record_dir,
+                                     cmd[i] == 'D' ? "dlf" : "qmdl");
+                    if (n > 0 && n < (int)sizeof path) qmdl_start(path);
+                } else if (cmd[i] == 'S') qmdl_stop(1);
             }
-        } else if (ready > 0 && input.revents != 0) break;
+        } else if (ready > 0 && inputs[0].revents != 0) break;
         if (ready < 0 && errno != EINTR) break;
         int64_t now = mono_ms();
+        if (((inputs[1].revents & POLLIN) || atomic_load(&g_dci_notice_overflow)) &&
+            dci_drain_notifications()) last_diag_output = now;
+        if (g_dci_reopen_pending && request_mask_work(0, LIVE_MASK_REOPEN)) g_dci_reopen_pending = 0;
+        if (now - last_health_request >= 30000) {
+            dci_health_request(DCI_HEALTH_PERIODIC);
+            last_health_request = now;
+        }
         if (now - last_snapshot < 1000) continue;
+        unsigned long diag_callbacks = atomic_load_explicit(&g_dci_callbacks, memory_order_relaxed);
+        if (diag_callbacks != last_diag_callbacks) {
+            last_diag_callbacks = diag_callbacks;
+            last_diag_output = now;
+            atomic_store_explicit(&g_diag_recovery_attempts, 0, memory_order_relaxed);
+        } else {
+            int attempts = atomic_load_explicit(&g_diag_recovery_attempts, memory_order_relaxed);
+            int64_t silent_ms = now - last_diag_output;
+            if (diag_recovery_due(silent_ms, attempts) &&
+                diag_channel_recovery_allowed(atomic_load(&g_dci_channel), atomic_load(&g_dci_closed_at), now)) {
+                atomic_store_explicit(&g_diag_recovery_silent_ms, silent_ms, memory_order_relaxed);
+                atomic_store_explicit(&g_diag_recovery_callbacks, diag_callbacks, memory_order_relaxed);
+                request_mask_work(0, LIVE_MASK_RECOVER);
+            }
+        }
+        int64_t lock_started = mono_ms();
         pthread_mutex_lock(&g_mu);
+        long long lock_wait = mono_ms() - lock_started;
+        /* Heartbeat first: the periodic status line must never queue behind the
+           QMDL file work below, or the app's watchdog sees a silent collector
+           while records are still being decoded (2026-11-28 exports). The
+           previous iteration's stall (if any) rides along in this line. */
+        emit_status_locked("running", 0);
+        int previous_sim = g_cur_sim;
+        for (g_cur_sim = 0; g_cur_sim < DIAG_SIM_STATES; g_cur_sim++) {
+            emit_serving_locked(&g_lte);
+            emit_serving_locked(&g_nr);
+        }
+        g_cur_sim = previous_sim;
+        int64_t qmdl_started = mono_ms();
         if (g_qmdl_fd >= 0 && !g_qmdl_error) qmdl_flush(g_qmdl_fd);
+        int64_t qmdl_ms = mono_ms() - qmdl_started;
         int finish_qmdl = g_qmdl_fd >= 0 && (g_qmdl_limit || g_qmdl_error);
         unsigned actions = live_mask_actions(now - connected_at, g_total_pkts, live_requested);
         if (actions & LIVE_MASK_ADD_DETAILS) g_live_details_before_first_packet = g_total_pkts == 0;
         if (g_qmdl_fd >= 0 && !finish_qmdl) qmdl_status_locked("recording");
-        emit_serving_locked(&g_lte);
-        emit_serving_locked(&g_nr);
-        emit_status_locked("running", 0);
         uc_tick(ev_ms());
         if (g_lc_start && now_ms() - g_lc_start >= 20000 && !g_lc_fmt && !g_reg.lc_imsregi) {
             emit_ims_provider("samsung_logcat", "unavailable", "false", "no_samsung_ims_tags");
@@ -5493,8 +7594,14 @@ int main(int argc, char **argv) {
         }
         if (g_diag_ims_pkts) emit_ims_provider("qualcomm_diag", "available", "true", "0x156E");
         pthread_mutex_unlock(&g_mu);
+        /* Only report real stalls; the next status line carries them. */
+        g_snap_lock_ms = lock_wait >= 500 ? lock_wait : 0;
+        g_snap_qmdl_ms = qmdl_ms >= 500 ? qmdl_ms : 0;
         if (finish_qmdl) qmdl_stop(1);
-        if (actions != LIVE_MASK_NONE && request_mask_work(0, actions)) live_requested |= actions;
+        if (actions != LIVE_MASK_NONE && request_mask_work(0, actions)) {
+            live_requested |= actions;
+            atomic_store(&g_live_requested, live_requested);
+        }
         last_snapshot = now;
     }
 
@@ -5507,8 +7614,13 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_dq_mu);
     if (g_dq_started) pthread_join(g_dq_th, NULL);
     logcat_stop();
+    pcap_stop();
     qmdl_stop_mask_worker();
+    dci_health_stop();
     dci_stop();
     if (g_lib) dlclose(g_lib);
+    signal(SIGCONT, SIG_IGN);
+    if (g_dci_notice_pipe[0] >= 0) close(g_dci_notice_pipe[0]);
+    if (g_dci_notice_pipe[1] >= 0) close(g_dci_notice_pipe[1]);
     return rc == 0 ? 0 : 10 + rc;
 }

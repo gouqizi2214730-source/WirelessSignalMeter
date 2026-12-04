@@ -46,10 +46,6 @@ import timber.log.Timber;
  */
 public class PreferenceUtils
 {
-    public static final int CAPABILITY_UNKNOWN = -1;
-    public static final int CAPABILITY_NOT_SUPPORTED = 0;
-    public static final int CAPABILITY_SUPPORTED = 1;
-    public static final int CAPABILITY_LOCATION_DISABLED = 2;
 
     /**
      * Maximum scan rate in seconds to prevent integer overflow when converting to milliseconds.
@@ -62,6 +58,9 @@ public class PreferenceUtils
      * Set to 200MB which is generous for log files.
      */
     private static final int MAX_ROLLOVER_SIZE_MB = 200;
+
+    private static final String INTENT_CONTROL_CONSENT_VERSION = "intent_control_consent_version";
+    private static final int CURRENT_INTENT_CONTROL_CONSENT_VERSION = 1;
 
     /**
      * Applies minimum and maximum scan rate validation.
@@ -363,6 +362,26 @@ public class PreferenceUtils
     }
 
     /**
+     * Requires fresh local consent once, because older releases persisted an enabled default.
+     * MDM restrictions are not modified. Call before initializing the settings screen.
+     */
+    public static synchronized boolean migrateIntentControlPreference(Context context)
+    {
+        final SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
+        if (preferences.getInt(INTENT_CONTROL_CONSENT_VERSION, 0) >= CURRENT_INTENT_CONTROL_CONSENT_VERSION)
+        {
+            return true;
+        }
+
+        final boolean saved = preferences.edit()
+                .putBoolean(NetworkSurveyConstants.PROPERTY_ALLOW_INTENT_CONTROL, false)
+                .putInt(INTENT_CONTROL_CONSENT_VERSION, CURRENT_INTENT_CONTROL_CONSENT_VERSION)
+                .commit();
+        if (!saved) Timber.w("Could not persist the external intent control consent migration");
+        return saved;
+    }
+
+    /**
      * Gets the preference for allowing intent control.
      * <p>
      * First, this method tries to pull the MDM provided allow intent control value. If it is not set (either because the device
@@ -395,47 +414,12 @@ public class PreferenceUtils
 
         final SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
 
-        // Next, try to use the value from user preferences, with a default fallback
-        return preferences.getBoolean(NetworkSurveyConstants.PROPERTY_ALLOW_INTENT_CONTROL, true);
-    }
-
-    /**
-     * Gets the preference for ignoring the WiFi scan throttling warning.
-     * <p>
-     * First, this method tries to pull the MDM provided auto start value. If it is not set (either because the device
-     * is not under MDM control, or if that specific value is not set by the MDM administrator) then the value is pulled
-     * from the Android Shared Preferences (aka from the user settings). If it is not set there then the provided default
-     * value is used.
-     * <p>
-     * Note: The MDM Override does not apply to this preference because it should be up to the MDM admin to decide
-     * if developer options have been disabled. If they have, then the user toggling the MDM override switch does not
-     * change anything.
-     *
-     * @param defaultValue The default value to fall back on if it could not be found.
-     * @param context      The context to use when getting the Shared Preferences and Restriction Manager.
-     * @return True if the Wi-Fi scan throttling warning should not be displayed, false if it should be displayed if
-     * throttling is enabled.
-     */
-    public static boolean getIgnoreWifiThrottlingWarningPreference(boolean defaultValue, Context context)
-    {
-        final RestrictionsManager restrictionsManager = (RestrictionsManager) context.getSystemService(Context.RESTRICTIONS_SERVICE);
-        String propertyKey = NetworkSurveyConstants.PROPERTY_IGNORE_WIFI_SCAN_THROTTLING_WARNING;
-
-        // First try to use the MDM provided value.
-        if (restrictionsManager != null)
+        // Historical local defaults are not evidence of consent. Explicit MDM values above still apply.
+        if (preferences.getInt(INTENT_CONTROL_CONSENT_VERSION, 0) < CURRENT_INTENT_CONTROL_CONSENT_VERSION)
         {
-            final Bundle mdmProperties = restrictionsManager.getApplicationRestrictions();
-
-            if (mdmProperties.containsKey(propertyKey))
-            {
-                return mdmProperties.getBoolean(propertyKey);
-            }
+            return false;
         }
-
-        final SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
-
-        // Next, try to use the value from user preferences, with a default fallback
-        return preferences.getBoolean(propertyKey, defaultValue);
+        return preferences.getBoolean(NetworkSurveyConstants.PROPERTY_ALLOW_INTENT_CONTROL, false);
     }
 
     /**
@@ -597,83 +581,6 @@ public class PreferenceUtils
     }
 
     /**
-     * Returns the currently selected satellite sort order as the index in R.array.sort_sats
-     *
-     * @return the currently selected satellite sort order as the index in R.array.sort_sats
-     */
-    public static int getSatSortOrderFromPreferences(Context context, SharedPreferences prefs)
-    {
-        Resources r = context.getResources();
-        String[] sortOptions = r.getStringArray(R.array.sort_sats);
-        String sortPref = prefs.getString(r.getString(
-                R.string.pref_key_default_sat_sort), sortOptions[0]);
-        for (int i = 0; i < sortOptions.length; i++)
-        {
-            if (sortPref.equalsIgnoreCase(sortOptions[i]))
-            {
-                return i;
-            }
-        }
-        return 0;  // Default to the first option
-    }
-
-    /**
-     * Gets a set of GnssTypes that should have their satellites displayed that has been saved to preferences. (All are shown if empty or null)
-     *
-     * @return a set of GnssTypes that should have their satellites displayed that has been saved to preferences. (All are shown if empty or null)
-     */
-    public static Set<GnssType> gnssFilter(Context context, SharedPreferences prefs)
-    {
-        Set<GnssType> filter = new LinkedHashSet<>();
-        Resources r = context.getResources();
-        String filterString = getString(r.getString(R.string.pref_key_default_sat_filter), prefs);
-        if (filterString == null)
-        {
-            return filter;
-        }
-        String[] parsedFilter = filterString.split(",");
-        for (String s : parsedFilter)
-        {
-            GnssType gnssType = GnssType.fromString(s);
-            if (gnssType != null)
-            {
-                filter.add(gnssType);
-            }
-        }
-        return filter;
-    }
-
-    /**
-     * Saves a set of GnssTypes that should have their satellites displayed to preferences. (All are shown if empty or null)
-     * Values are persisted as string of comma-separated values, with each of the enum values .toString() called
-     *
-     * @param filter a set of GnssTypes that should have their satellites displayed. (All are shown if empty or null)
-     */
-    public static void saveGnssFilter(Context context, Set<GnssType> filter, SharedPreferences prefs)
-    {
-        Resources r = context.getResources();
-        StringBuilder filterString = new StringBuilder();
-        for (GnssType gnssType : filter)
-        {
-            filterString.append(gnssType.toString()).append(",");
-        }
-        // Remove the last comma (if there was at least one entry)
-        if (!filter.isEmpty())
-        {
-            filterString.deleteCharAt(filterString.length() - 1);
-        }
-        saveString(prefs, r.getString(R.string.pref_key_default_sat_filter), filterString.toString());
-    }
-
-    /**
-     * Clears any active GNSS filter so all satellites are displayed
-     */
-    public static void clearGnssFilter(Context context, SharedPreferences prefs)
-    {
-        saveGnssFilter(context, emptySet(), prefs);
-    }
-
-    /**
      * Removes the specified preference by deleting it
      */
     public static void remove(String key)
@@ -690,11 +597,6 @@ public class PreferenceUtils
     public static void denyBackgroundLocationPermission(Context context)
     {
         PreferenceManager.getDefaultSharedPreferences(context).edit().putBoolean(NetworkSurveyConstants.PROPERTY_KEY_DENIED_BACKGROUND_LOCATION_PERMISSION, true).apply();
-    }
-
-    public static boolean displayServingCellCoverageOnMap(Context context)
-    {
-        return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(NetworkSurveyConstants.PROPERTY_MAP_DISPLAY_SERVING_CELL_COVERAGE, true);
     }
 
     /**
@@ -782,34 +684,5 @@ public class PreferenceUtils
                 return NetworkSurveyConstants.DEFAULT_BATTERY_THRESHOLD_PERCENT;
             }
         }
-    }
-
-    // ============================================================================
-    // Display Settings Helper Methods
-    // ============================================================================
-
-    /**
-     * Gets the measurement units preference (metric or imperial).
-     *
-     * @param context The context to use when getting the Shared Preferences.
-     * @return The measurement units preference value ("metric" or "imperial").
-     */
-    public static String getMeasurementUnits(Context context)
-    {
-        return PreferenceManager.getDefaultSharedPreferences(context)
-                .getString(NetworkSurveyConstants.PROPERTY_MEASUREMENT_UNITS,
-                        NetworkSurveyConstants.DEFAULT_MEASUREMENT_UNITS);
-    }
-
-    /**
-     * Checks if imperial units should be used for display.
-     *
-     * @param context The context to use when getting the Shared Preferences.
-     * @return True if imperial units should be used, false for metric.
-     */
-    public static boolean useImperialUnits(Context context)
-    {
-        return NetworkSurveyConstants.MEASUREMENT_UNITS_IMPERIAL
-                .equals(getMeasurementUnits(context));
     }
 }

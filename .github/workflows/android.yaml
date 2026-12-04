@@ -1,11 +1,14 @@
 name: Network Survey CI
 
 on:
+  # This fork works on main; keep develop listed too for upstream parity.
   pull_request:
     branches:
+      - 'main'
       - 'develop'
   push:
     branches:
+      - 'main'
       - 'develop'
 
   # Allows you to run this workflow manually from the Actions tab
@@ -41,25 +44,31 @@ jobs:
           name: Network Survey CDR Debug APK
           path: networksurvey/build/outputs/apk/cdr/debug/*.apk
 
-      - name: Save google-services.json
-        env:
-          GOOGLE_SERVICES: ${{ secrets.GOOGLE_SERVICES }}
-        run: echo "$GOOGLE_SERVICES" > networksurvey/google-services.json
+  host-c-tests:
+    name: Host C tests (diag queue)
+    runs-on: ubuntu-latest
 
-      - name: Build Regular APK
-        env:
-          NS_API_KEY: ${{ secrets.NS_API_KEY }}
-          OCID_API_KEY: ${{ secrets.OCID_API_KEY }}
-        run: ./gradlew assembleRegularDebug
-          -PnsApiKey=$NS_API_KEY
-          -PocidApiKey=$OCID_API_KEY
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@v6
 
-      - name: Upload Regular APK
-        uses: actions/upload-artifact@v6
-        with:
-          name: Network Survey Regular Debug APK
-          path: networksurvey/build/outputs/apk/regular/debug/*.apk
-
+      # DCI fixtures use deterministic OS/vendor substitutes and need no phone.
+      - name: Build and run diag_queue_test
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 -o diag_queue_test networksurvey/src/test/cpp/diag_queue_test.c
+          ./diag_queue_test
+          python3 networksurvey/src/test/cpp/extract_dci_health_test.py /tmp/wsm-health-test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -O2 -I /tmp/wsm-health-test -o diag_dci_health_test networksurvey/src/test/cpp/diag_dci_health_test.c
+          ./diag_dci_health_test
+          python3 networksurvey/src/test/cpp/extract_dci_test.py /tmp/wsm-dci-test
+          cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -O2 -I /tmp/wsm-dci-test -o diag_dci_test networksurvey/src/test/cpp/diag_dci_test.c
+          ./diag_dci_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -o nr_csf_window_test networksurvey/src/test/cpp/nr_csf_window_test.c
+          ./nr_csf_window_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -o signal_hex_test networksurvey/src/test/cpp/signal_hex_test.c
+          ./signal_hex_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -o sip_sniff_test networksurvey/src/test/cpp/sip_sniff_test.c
+          ./sip_sniff_test
 
   test:
     if: "! startsWith(github.event.head_commit.message, 'Bump version to')"

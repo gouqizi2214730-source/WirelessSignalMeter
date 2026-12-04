@@ -1,8 +1,10 @@
 package com.craxiom.networksurvey.ui.util
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.PersistableBundle
 import android.widget.Toast
 import com.craxiom.networksurvey.R
 
@@ -16,22 +18,16 @@ fun copyTextToClipboard(
     clipLabel: String,
     text: String,
     toastMessage: String,
+    sensitive: Boolean = false,
 ) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(ClipData.newPlainText(clipLabel, text))
+    val clip = ClipData.newPlainText(clipLabel, text)
+    if (sensitive) {
+        val extras = clip.description.extras ?: PersistableBundle()
+        extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        clip.description.extras = extras
+    }
+    clipboard.setPrimaryClip(clip)
     Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
 }
 
-/**
- * Copies [missionId] to the clipboard using the shared Mission ID label and toast strings. The
- * dashboard Mission ID card and the active survey monitor both expose this same copy action, so
- * the string choices live here to keep the two in sync.
- */
-fun copyMissionIdToClipboard(context: Context, missionId: String) {
-    copyTextToClipboard(
-        context,
-        context.getString(R.string.mission_id_card_title),
-        missionId,
-        context.getString(R.string.mission_id_copied),
-    )
-}

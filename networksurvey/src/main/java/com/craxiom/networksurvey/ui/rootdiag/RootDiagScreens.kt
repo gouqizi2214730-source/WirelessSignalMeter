@@ -1,5 +1,6 @@
 package com.craxiom.networksurvey.ui.rootdiag
 
+import android.content.SharedPreferences
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,25 +28,27 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -60,7 +63,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.widget.Toast
 import com.craxiom.networksurvey.R
+import com.craxiom.networksurvey.ui.common.AppDialog
+import com.craxiom.networksurvey.ui.common.AppMenu
+import com.craxiom.networksurvey.ui.common.AppMenuItem
+import androidx.compose.ui.state.ToggleableState
+import top.yukonga.miuix.kmp.basic.Checkbox
 import com.craxiom.networksurvey.ui.dashboard.DashboardCardDefaults
 import com.craxiom.networksurvey.ui.main.appbar.AppBarAction
 import com.craxiom.networksurvey.ui.main.appbar.TitleBar
@@ -69,8 +78,10 @@ import com.craxiom.networksurvey.util.CellularUtils
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import top.yukonga.miuix.kmp.basic.Scaffold
 
 internal data class DiagField(val label: String, val value: String)
 
@@ -100,9 +111,12 @@ private val recordNames = mapOf(
     "ims_session" to "IMS Session",
     "ims_media" to "RTP / RTCP",
     "sip" to "IMS SIP",
+    "nr_rach" to "NR RACH",
+    "lte_rach" to "LTE RACH",
 )
 
 private val fieldLabels = mapOf(
+    "sim" to "SIM",
     "rat" to "RAT", "pci" to "Physical Cell ID", "arfcn" to "ARFCN", "earfcn" to "EARFCN",
     "ul_earfcn" to "UL EARFCN", "ul_arfcn" to "UL ARFCN", "band" to "Band",
     "freq_mhz" to "Frequency", "ssb_arfcn" to "SSB ARFCN", "dl_arfcn" to "DL ARFCN",
@@ -147,6 +161,20 @@ private val fieldLabels = mapOf(
     "received_elapsed_ms" to "Received monotonic time (ms)", "clock_id" to "Clock domain",
     "sinr_rx2" to "SINR Rx2", "sinr_rx3" to "SINR Rx3",
     "retx_pct" to "Retransmission", "crc_fail" to "CRC failures",
+    "meas_event" to "Measurement event", "quantity" to "Quantity",
+    "threshold_raw" to "Threshold (raw)", "threshold_dbm" to "Threshold", "threshold_db" to "Threshold",
+    "hysteresis_db" to "Hysteresis", "ttt_ms" to "Time to trigger (ms)", "offset_db" to "Offset",
+    "meas_event" to "Measurement event", "quantity" to "Quantity",
+    "threshold_raw" to "Threshold (raw)", "threshold_dbm" to "Threshold", "threshold_db" to "Threshold",
+    "hysteresis_db" to "Hysteresis", "ttt_ms" to "Time to trigger (ms)", "offset_db" to "Offset",
+    "meas_id" to "Measurement ID", "report_id" to "Report config ID", "object_id" to "Measurement object ID",
+    "object_earfcn" to "Object EARFCN", "object_arfcn" to "Object ARFCN",
+    "report" to "Trigger", "best_pci" to "Best neighbor PCI", "best_delta_db" to "Best neighbor lead (dB)",
+    "triggered_by" to "Triggered by", "target_pci" to "Target PCI",
+    "sib_mask" to "SIBs", "q_hyst_db" to "q-Hyst", "priority" to "Reselection priority",
+    "t_reselect_s" to "t-Reselection (s)", "s_intra_search_db" to "s-IntraSearch",
+    "thresh_serving_low_db" to "threshServingLow", "thresh_x_high_db" to "threshX-High",
+    "thresh_x_low_db" to "threshX-Low",
 )
 
 private fun valueOf(key: String, value: Any): String = when {
@@ -177,17 +205,103 @@ private val nasNames = mapOf(
     "ESM 0xCD" to "Deactivate EPS Bearer Request",
 )
 
-internal fun DiagRecord.title(): String = data.optString("display_msg").ifBlank {
-    data.optString("msg").let { nasNames[it] ?: it }
-}.ifBlank {
-    data.optString("event").ifBlank {
-        data.optString("method").ifBlank {
-            if (type == "sip" && data.has("status")) "SIP ${data.optInt("status")}"
-            else if (type == "rrc" && data.optString("ch") !in setOf("", "?")) data.optString("ch")
-            else recordNames[type] ?: type
+internal fun DiagRecord.title(): String = when {
+    /* L3 measurement events in the drive-test vocabulary (walktour's
+       "NR EVENT A3"): a fired report names its trigger, a config names
+       the event it arms. */
+    type == "event" && data.optString("event") == "meas_config" ->
+        MeasEventName.name(data.optString("meas_event")) ?: "MeasConfig"
+    type == "event" && data.optString("event") == "mr_trigger" ->
+        MeasEventName.name(data.optString("report")) ?: data.optString("display_msg")
+    else -> data.optString("display_msg").ifBlank {
+        data.optString("msg").let { nasNames[it] ?: it }
+    }.ifBlank {
+        data.optString("event").ifBlank {
+            data.optString("method").ifBlank {
+                if (type == "sip") {
+                    val status = data.optInt("status", -1)
+                    val reason = data.optString("reason")
+                    when {
+                        status >= 0 && reason.isNotBlank() -> "SIP $status $reason"
+                        status >= 0 -> "SIP $status"
+                        else -> recordNames[type] ?: type
+                    }
+                } else if (type == "rrc" && data.optString("ch") !in setOf("", "?")) data.optString("ch")
+                else recordNames[type] ?: type
+            }
         }
     }
 }
+
+/**
+ * The message as it went over the air, for the copy action (#56): RRC/NAS PDUs as
+ * contiguous lowercase hex, and a modem SIP message as its full text. Null when the
+ * collector did not capture the original bytes (logcat SIP, measurements, events).
+ */
+internal fun DiagRecord.rawStream(): String? {
+    rawText?.let { return it }
+    rawPdu?.let { return it.hex() }
+    /* Every SIP source keeps its text in decoded_tree_private: 0x156E carries
+       the modem text and the pcap record carries the packet text. */
+    if (type == "sip") {
+        return data.optString("decoded_tree_private").takeIf(String::isNotBlank)
+    }
+    return null
+}
+
+internal fun buildSignalingTranscript(records: List<DiagRecord>): String {
+    val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT)
+    val ordered = records.sortedWith(
+        compareBy<DiagRecord> {
+            it.time.takeIf { timestamp -> timestamp > 0 }
+                ?: it.data.optLong("received_time_ms").takeIf { timestamp -> timestamp > 0 }
+                ?: it.receivedAt
+        }.thenBy { it.id },
+    )
+    return buildString {
+        appendLine("无线无忧信令导出")
+        appendLine("记录数: ${ordered.size}")
+        appendLine("时间顺序: 升序")
+        appendLine("隐私字段: 已包含解析树和原始码流，请勿分享")
+        for ((index, record) in ordered.withIndex()) {
+            if (index > 0) appendLine()
+            appendLine("*".repeat(80))
+            val timestamp = record.time.takeIf { it > 0 }
+                ?: record.data.optLong("received_time_ms").takeIf { it > 0 }
+                ?: record.receivedAt
+            appendLine("${timeFormat.format(Date(timestamp))}  ${record.title()}")
+            appendLine(
+                listOfNotNull(
+                    "type=${record.type}",
+                    "src=${record.source}".takeIf { record.source.isNotBlank() },
+                    "dir=${record.direction}".takeIf { record.direction.isNotBlank() },
+                    "rat=${record.data.optString("rat")}".takeIf { record.data.optString("rat").isNotBlank() },
+                    "task=${record.taskId}".takeIf { record.taskId != null },
+                ).joinToString("  "),
+            )
+            val tree = record.selectedDecodedTree(showPrivateFields = true).trim().ifBlank {
+                record.messageTree(
+                    masked = "已隐藏",
+                    unknownPaging = "暂无分页明细",
+                    noFields = "暂无解析字段",
+                    extension = "扩展字段未展开",
+                    partial = "部分字段未解码",
+                    showPrivateFields = true,
+                )
+            }.ifBlank { "暂无解析字段" }
+            appendLine("解析:")
+            appendLine(tree)
+            appendLine("码流:")
+            appendLine(record.rawStream().orEmpty().ifBlank { "—" })
+        }
+        appendLine()
+        appendLine("*".repeat(80))
+    }
+}
+
+internal fun DiagRecord.selectedDecodedTree(showPrivateFields: Boolean): String =
+    if (showPrivateFields) data.optString("decoded_tree_private").ifBlank { decodedTree }
+    else decodedTree
 
 internal fun DiagRecord.isEstimated(): Boolean = data.optInt("tentative") == 1 || data.optInt("guess") == 1
 
@@ -210,8 +324,116 @@ internal fun JSONObject?.fixedSignalFields(keys: List<String>): List<DiagField> 
 
 private enum class ProtocolFilter(val label: Int) {
     All(R.string.diag_filter_all), Nr(R.string.diag_filter_nr), Lte(R.string.diag_filter_lte), Nas(R.string.diag_filter_nas),
-    Ims(R.string.diag_filter_ims), Event(R.string.diag_filter_event),
+    Ims(R.string.diag_filter_ims),
 }
+
+private enum class Workbench { Signaling, Events }
+
+private enum class EventFilter(val label: Int) {
+    All(R.string.diag_filter_all),
+    Handover(R.string.diag_filter_handover),
+    Access(R.string.diag_filter_access),
+    Registration(R.string.diag_filter_registration),
+    Call(R.string.diag_filter_call),
+    Other(R.string.diag_filter_other),
+}
+
+@Composable
+private fun processEventTitle(key: String): String = stringResource(when (key) {
+    "handover_request" -> R.string.diag_pe_handover_request
+    "handover_in_progress" -> R.string.diag_pe_handover_in_progress
+    "handover_success" -> R.string.diag_pe_handover_success
+    "handover_failure" -> R.string.diag_pe_handover_failure
+    "prach_request" -> R.string.diag_pe_prach_request
+    "prach_in_progress" -> R.string.diag_pe_prach_in_progress
+    "prach_success" -> R.string.diag_pe_prach_success
+    "rrc_reestablishment_request" -> R.string.diag_pe_rrc_reestablishment_request
+    "rrc_reestablishment_in_progress" -> R.string.diag_pe_rrc_reestablishment_in_progress
+    "rrc_reestablishment_success" -> R.string.diag_pe_rrc_reestablishment_success
+    "rrc_reestablishment_failure" -> R.string.diag_pe_rrc_reestablishment_failure
+    "redirection_request" -> R.string.diag_pe_redirection_request
+    "redirection_in_progress" -> R.string.diag_pe_redirection_in_progress
+    "redirection_success" -> R.string.diag_pe_redirection_success
+    "access_request" -> R.string.diag_pe_access_request
+    "access_in_progress" -> R.string.diag_pe_access_in_progress
+    "access_success" -> R.string.diag_pe_access_success
+    "access_failure" -> R.string.diag_pe_access_failure
+    "attach_request" -> R.string.diag_pe_attach_request
+    "attach_in_progress" -> R.string.diag_pe_attach_in_progress
+    "attach_success" -> R.string.diag_pe_attach_success
+    "attach_failure" -> R.string.diag_pe_attach_failure
+    "tau_request" -> R.string.diag_pe_tau_request
+    "tau_success" -> R.string.diag_pe_tau_success
+    "tau_complete" -> R.string.diag_pe_tau_complete
+    "tau_failure" -> R.string.diag_pe_tau_failure
+    "registration_request" -> R.string.diag_pe_registration_request
+    "registration_accept" -> R.string.diag_pe_registration_accept
+    "registration_complete" -> R.string.diag_pe_registration_complete
+    "registration_failure" -> R.string.diag_pe_registration_failure
+    "service_request" -> R.string.diag_pe_service_request
+    "service_accept" -> R.string.diag_pe_service_accept
+    "service_failure" -> R.string.diag_pe_service_failure
+    "detach_request" -> R.string.diag_pe_detach_request
+    "detach_accept" -> R.string.diag_pe_detach_accept
+    "pdu_session_established" -> R.string.diag_pe_pdu_session_established
+    "pdu_session_modified" -> R.string.diag_pe_pdu_session_modified
+    "qos_flow_update" -> R.string.diag_pe_qos_flow_update
+    "pdu_session_release" -> R.string.diag_pe_pdu_session_release
+    "bearer_activation_request" -> R.string.diag_pe_bearer_activation_request
+    "dedicated_bearer_request" -> R.string.diag_pe_dedicated_bearer_request
+    "bearer_release" -> R.string.diag_pe_bearer_release
+    "call_attempt" -> R.string.diag_pe_call_attempt
+    "call_progress" -> R.string.diag_pe_call_progress
+    "call_alerting" -> R.string.diag_pe_call_alerting
+    "call_established" -> R.string.diag_pe_call_established
+    "call_rejected" -> R.string.diag_pe_call_rejected
+    "call_cancelled" -> R.string.diag_pe_call_cancelled
+    "call_release" -> R.string.diag_pe_call_release
+    "call_drop" -> R.string.diag_pe_call_drop
+    "ims_register_request" -> R.string.diag_pe_ims_register_request
+    "ims_register_challenge" -> R.string.diag_pe_ims_register_challenge
+    "ims_register_success" -> R.string.diag_pe_ims_register_success
+    "ims_register_failure" -> R.string.diag_pe_ims_register_failure
+    "ims_deregister_request" -> R.string.diag_pe_ims_deregister_request
+    "ims_deregister_success" -> R.string.diag_pe_ims_deregister_success
+    else -> R.string.diag_pe_generic
+})
+
+@Composable
+private fun processPhaseLabel(phase: String): String = stringResource(when (phase) {
+    "request" -> R.string.diag_phase_request
+    "in_progress" -> R.string.diag_phase_in_progress
+    "success" -> R.string.diag_phase_success
+    "failure" -> R.string.diag_phase_failure
+    "release" -> R.string.diag_phase_release
+    else -> R.string.diag_pe_generic
+})
+
+@Composable
+private fun processNonClaim(key: String): String = stringResource(when (key) {
+    "rrc_complete_is_not_handover_success" -> R.string.diag_nc_rrc_complete_is_not_handover_success
+    "mobility_command_is_not_handover_success" -> R.string.diag_nc_mobility_command_is_not_handover_success
+    "target_setup_may_be_redirect" -> R.string.diag_nc_target_setup_may_be_redirect
+    "handover_success_is_one_procedure" -> R.string.diag_nc_handover_success_is_one_procedure
+    "reestablishment_while_handover_open" -> R.string.diag_nc_reestablishment_while_handover_open
+    "reestablishment_handover_failure" -> R.string.diag_nc_reestablishment_handover_failure
+    "reestablishment_request_is_not_rlf_cause" -> R.string.diag_nc_reestablishment_request_is_not_rlf_cause
+    "reestablishment_response_is_not_success" -> R.string.diag_nc_reestablishment_response_is_not_success
+    "reestablishment_complete_is_not_rlf_cause" -> R.string.diag_nc_reestablishment_complete_is_not_rlf_cause
+    "redirection_release_is_not_target_access" -> R.string.diag_nc_redirection_release_is_not_target_access
+    "observed_bearer_change_is_not_session_kpi" -> R.string.diag_nc_observed_bearer_change_is_not_session_kpi
+    "msg2_is_not_contention_resolution" -> R.string.diag_nc_msg2_is_not_contention_resolution
+    "missing_ta_is_not_prach_failure" -> R.string.diag_nc_missing_ta_is_not_prach_failure
+    "setup_is_not_access_success" -> R.string.diag_nc_setup_is_not_access_success
+    "setup_not_in_trace" -> R.string.diag_nc_setup_not_in_trace
+    "attach_accept_is_not_attach_success" -> R.string.diag_nc_attach_accept_is_not_attach_success
+    "tau_complete_not_required" -> R.string.diag_nc_tau_complete_not_required
+    "registration_accept_is_not_ue_complete" -> R.string.diag_nc_registration_accept_is_not_ue_complete
+    "result_without_request" -> R.string.diag_nc_result_without_request
+    "bye_abnormal_is_heuristic" -> R.string.diag_nc_bye_abnormal_is_heuristic
+    "not_a_success_rate" -> R.string.diag_nc_not_a_success_rate
+    else -> R.string.diag_nc_not_a_success_rate
+})
 
 private enum class SignalingProtocol(val label: Int) {
     Rrc(R.string.diag_filter_rrc), Nas(R.string.diag_filter_nas), Ims(R.string.diag_filter_ims),
@@ -233,6 +455,37 @@ private val DiagRecord.isUnknownRrc: Boolean
 private val DiagRecord.isPacket: Boolean get() = type == "rrc" || type == "nas" || type == "nas_pdu" || type == "sip"
 private val DiagRecord.isTimelineEvent: Boolean
     get() = protocol == SignalingProtocol.Event || data.optBoolean("timeline_event")
+
+private val DiagRecord.isSignalingMessage: Boolean
+    get() = type in setOf("rrc", "nas", "nas_pdu", "nas_qos", "nas_mm", "sip", "ims_session", "ims_reg_log")
+
+private val DiagRecord.isWorkbenchEvent: Boolean
+    get() = type == "process_event" || type == "event" || type == "cell_change" || type == "nas_release" ||
+        type == "ims_call" || type == "ims_reg" || type == "ims_state"
+
+private fun DiagRecord.matchesEvent(filter: EventFilter): Boolean {
+    val family = data.optString("family")
+    val legacy = type != "process_event"
+    val grouped = family in setOf(
+        "handover", "redirection", "prach", "rrc_access", "attach", "tau", "registration", "call", "ims_register",
+    )
+    return when (filter) {
+        EventFilter.All -> true
+        EventFilter.Handover -> family == "handover" || family == "redirection"
+        EventFilter.Access -> family == "prach" || family == "rrc_access"
+        EventFilter.Registration -> family in setOf("attach", "tau", "registration", "ims_register")
+        EventFilter.Call -> family == "call"
+        EventFilter.Other -> legacy || !grouped
+    }
+}
+
+private fun DiagRecord.linkedMessages(records: List<DiagRecord>): List<DiagRecord> {
+    val ids = data.optJSONArray("message_ids") ?: return emptyList()
+    return (0 until ids.length()).mapNotNull { index ->
+        val id = ids.optLong(index, -1)
+        records.firstOrNull { it.id == id }
+    }
+}
 
 private val DiagRecord.direction: String
     get() = data.optString("dir").ifBlank {
@@ -263,11 +516,78 @@ private val DiagRecord.channelLabel: String get() = data.optString("ch").let { c
 @Composable
 private fun DiagRecord.signalingHeading(protocol: String): String =
     listOf(formatTime(time), data.optString("rat").ifBlank { protocol }, directionArrow,
-        if (type == "cell_change") stringResource(R.string.diag_event_cell_change)
-        else title().replaceFirstChar { it.uppercase() }).filter(String::isNotBlank).joinToString("  ")
+        when (type) {
+            "cell_change" -> stringResource(R.string.diag_event_cell_change)
+            "process_event" -> processEventTitle(data.optString("title_key"))
+            else -> title().replaceFirstChar { it.uppercase() }
+        }).filter(String::isNotBlank).joinToString("  ")
 
-private fun DiagRecord.signalingInfo(protocol: String): String = buildList {
+@Composable
+private fun DiagRecord.signalingInfo(protocol: String): String {
+    val phaseLabel = if (type == "process_event") processPhaseLabel(data.optString("phase")) else ""
+    return buildList {
+    if (type == "process_event") {
+        add(phaseLabel)
+        data.optString("evidence").takeIf { it.isNotBlank() }?.let { add(it) }
+        data.optString("detail").takeIf { it == "MO" || it == "MT" }?.let { add(it) }
+        return@buildList
+    }
     val rat = data.optString("rat")
+    if (type == "sip") {
+        val parts = mutableListOf<String>()
+        data.optString("cseq").takeIf { it.isNotBlank() }?.let { parts.add("CSeq $it") }
+        data.optInt("len", -1).takeIf { it > 0 }?.let { parts.add("$it B") }
+        data.optString("src").takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        add(parts.joinToString(" · "))
+        return@buildList
+    }
+    /* MeasConfig events carry the trigger parameters rather than a message. */
+    if (type == "event" && data.optString("event") == "meas_config") {
+        fun number(key: String) = data.optDouble(key, Double.NaN).takeIf { it.isFinite() }
+            ?.let { String.format(Locale.ROOT, if (it % 1.0 == 0.0) "%.0f" else "%.1f", it) }
+        val parts = mutableListOf<String>()
+        data.optString("meas_event").takeIf { it.isNotBlank() }?.let(parts::add)
+        val quantity = data.optString("quantity")
+        val threshold = when {
+            data.has("threshold_dbm") -> number("threshold_dbm")?.let { "$it dBm" }
+            data.has("threshold_db") -> number("threshold_db")?.let { "$it dB" }
+            else -> null
+        }
+        if (threshold != null) parts.add(listOf(quantity, threshold).filter(String::isNotBlank).joinToString(" "))
+        data.optInt("hysteresis_db", -1).takeIf { it >= 0 }?.let { parts.add("Hyst $it dB") }
+        data.optInt("ttt_ms", -1).takeIf { it >= 0 }?.let { parts.add("TTT $it ms") }
+        data.optInt("offset_db", Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }?.let { parts.add("Off $it dB") }
+        if (parts.isNotEmpty()) add(parts.joinToString("  ·  "))
+        return@buildList
+    }
+    /* A measurement report tied to a MeasConfig trigger: MR #id · A3 · best PCI · lead · offset. */
+    if (type == "event" && data.optString("event") == "mr_trigger") {
+        fun number(key: String) = data.optDouble(key, Double.NaN).takeIf { it.isFinite() }
+            ?.let { String.format(Locale.ROOT, if (it % 1.0 == 0.0) "%.0f" else "%.1f", it) }
+        val parts = mutableListOf<String>()
+        data.optString("report").takeIf { it.isNotBlank() }?.let(parts::add)
+        data.optInt("best_pci", -1).takeIf { it >= 0 }?.let { parts.add("best PCI $it") }
+        number("best_delta_db")?.let { parts.add(if (it.startsWith("-")) "Δ $it dB" else "Δ +$it dB") }
+        data.optInt("offset_db", Int.MIN_VALUE).takeIf { it != Int.MIN_VALUE }?.let { parts.add("off $it dB") }
+        if (parts.isNotEmpty()) add(parts.joinToString("  ·  "))
+        return@buildList
+    }
+    /* Broadcast reselection parameters: SIB 3/5 · qHyst 4 dB · prio 7 · ... */
+    if (type == "event" && data.optString("event") == "reselection") {
+        val parts = mutableListOf<String>()
+        val mask = data.optInt("sib_mask", 0)
+        val sibs = (1..8).filter { mask and (1 shl it) != 0 }
+        if (sibs.isNotEmpty()) parts.add("SIB " + sibs.joinToString("/"))
+        data.optInt("q_hyst_db", -1).takeIf { it >= 0 }?.let { parts.add("qHyst $it dB") }
+        data.optInt("priority", -1).takeIf { it >= 0 }?.let { parts.add("prio $it") }
+        data.optInt("t_reselect_s", -1).takeIf { it >= 0 }?.let { parts.add("tRes $it s") }
+        data.optInt("s_intra_search_db", -1).takeIf { it >= 0 }?.let { parts.add("sIntra $it dB") }
+        data.optInt("thresh_serving_low_db", -1).takeIf { it >= 0 }?.let { parts.add("thSrv $it dB") }
+        data.optInt("thresh_x_high_db", -1).takeIf { it >= 0 }?.let { parts.add("thX-H $it dB") }
+        data.optInt("thresh_x_low_db", -1).takeIf { it >= 0 }?.let { parts.add("thX-L $it dB") }
+        if (parts.isNotEmpty()) add(parts.joinToString("  ·  "))
+        return@buildList
+    }
     if (type == "cell_change") {
         fun cell(prefix: String): String = buildList {
             data.optInt("${prefix}_pci", -1).takeIf { it >= 0 }?.let { add("PCI $it") }
@@ -295,6 +615,7 @@ private fun DiagRecord.signalingInfo(protocol: String): String = buildList {
     }
     data.optInt("reassembled_len", data.optInt("len", -1)).takeIf { it >= 0 }?.let { add("$it B") }
 }.joinToString("  ")
+}
 
 private fun DiagRecord.matches(filter: ProtocolFilter, includeDiagnostics: Boolean): Boolean = when (filter) {
     ProtocolFilter.All -> includeDiagnostics || isPacket
@@ -302,48 +623,88 @@ private fun DiagRecord.matches(filter: ProtocolFilter, includeDiagnostics: Boole
     ProtocolFilter.Lte -> protocol == SignalingProtocol.Rrc && data.optString("rat") == "LTE"
     ProtocolFilter.Nas -> protocol == SignalingProtocol.Nas || data.has("dedicatedNAS") || data.has("nested_nas")
     ProtocolFilter.Ims -> protocol == SignalingProtocol.Ims
-    ProtocolFilter.Event -> isTimelineEvent
 }
 
 @Composable
 internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
-    val status by viewModel.signal.collectAsStateWithLifecycle()
-    val capability by viewModel.capability.collectAsStateWithLifecycle()
-    val records by viewModel.signaling.collectAsStateWithLifecycle()
-    val qmdl by viewModel.qmdl.collectAsStateWithLifecycle()
-    val collectionMode by viewModel.collectionMode.collectAsStateWithLifecycle()
-    val exportProgress by viewModel.qmdlExportProgress.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var confirmQmdl by rememberSaveable { mutableStateOf(false) }
-    val qmdlExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri != null) viewModel.exportQmdl(uri)
+    val status by viewModel.signal.collectAsStateWithLifecycle()
+    val records by viewModel.signaling.collectAsStateWithLifecycle()
+    val selectedSim by SimSelection.target.collectAsStateWithLifecycle()
+    val simBindings by SimSelection.bindings.collectAsStateWithLifecycle()
+    val diagnosticSim = remember(selectedSim, simBindings, status.simTagged) {
+        SimSelection.diagnosticSim(status.simTagged)
     }
-    fun chooseQmdlDestination() {
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
-        qmdlExporter.launch("wireless-$stamp.qmdl")
+    val cardRecords = remember(records, selectedSim, diagnosticSim) {
+        records.filter { it.matchesSelectedSim(selectedSim, diagnosticSim) }
     }
+    val qmdl by viewModel.qmdl.collectAsStateWithLifecycle()
+    DisposableEffect(Unit) {
+        com.craxiom.networksurvey.util.FramePerformanceDiagnostics.tag("signaling")
+        onDispose { com.craxiom.networksurvey.util.FramePerformanceDiagnostics.tag("") }
+    }
+    var workbench by rememberSaveable { mutableStateOf(Workbench.Signaling) }
     var filter by rememberSaveable { mutableStateOf(ProtocolFilter.All) }
+    var eventFilter by rememberSaveable { mutableStateOf(EventFilter.All) }
     var search by rememberSaveable { mutableStateOf("") }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var showPaging by rememberSaveable { mutableStateOf(true) }
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showPrivateFields by remember { mutableStateOf(RootDiagPrefs.showPrivateFields(context)) }
     var menuOpen by remember { mutableStateOf(false) }
+    val exportScope = rememberCoroutineScope()
+    val signalingExporter = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) exportScope.launch {
+            try {
+                viewModel.exportSignalingTranscript(uri, cardRecords)
+                Toast.makeText(context, R.string.diag_signal_exported, Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                Toast.makeText(context, R.string.diag_signal_export_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     var followLatest by rememberSaveable { mutableStateOf(true) }
     var openedMessages by remember { mutableStateOf(emptyList<DiagRecord>()) }
     var openedIndex by remember { mutableStateOf(-1) }
     var linkedPacket by remember { mutableStateOf<DiagRecord?>(null) }
-    val visible = remember(records, filter, search, showPaging, showDiagnostics) {
+    LaunchedEffect(selectedSim) {
+        openedMessages = emptyList()
+        openedIndex = -1
+        linkedPacket = null
+    }
+    DisposableEffect(context) {
+        val prefs = RootDiagPrefs.store(context)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == RootDiagPrefs.SHOW_PRIVATE_FIELDS) {
+                showPrivateFields = RootDiagPrefs.showPrivateFields(context)
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    val visible = remember(cardRecords, workbench, filter, eventFilter, search, showPaging, showDiagnostics) {
         val query = search.trim()
-        records.filter { record ->
+        cardRecords.filter { record ->
             val nas = record.data.optString("nested_nas").ifBlank {
                 record.data.optJSONObject("dedicatedNAS")?.optString("nas_message_type").orEmpty()
             }
-            record.matches(filter, showDiagnostics || query.isNotEmpty()) &&
-                (!record.isUnknownRrc || showDiagnostics || query.isNotEmpty()) &&
-                (showPaging || query.isNotEmpty() || !record.isPaging) &&
-                (query.isEmpty() || record.title().contains(query, ignoreCase = true) ||
+            val shown = if (workbench == Workbench.Signaling) {
+                record.isSignalingMessage &&
+                    record.matches(filter, showDiagnostics || query.isNotEmpty()) &&
+                    (!record.isUnknownRrc || showDiagnostics || query.isNotEmpty()) &&
+                    (showPaging || query.isNotEmpty() || !record.isPaging)
+            } else {
+                record.isWorkbenchEvent && record.matchesEvent(eventFilter)
+            }
+            shown && (query.isEmpty() || record.title().contains(query, ignoreCase = true) ||
                 record.data.optString("msg").contains(query, ignoreCase = true) ||
                 record.data.optString("event").contains(query, ignoreCase = true) ||
+                record.data.optString("title_key").contains(query, ignoreCase = true) ||
+                record.data.optString("title_zh").contains(query, ignoreCase = true) ||
+                record.data.optString("evidence").contains(query, ignoreCase = true) ||
+                record.data.optString("family").contains(query, ignoreCase = true) ||
                 (nasNames[nas] ?: nas).contains(query, ignoreCase = true))
         }
     }
@@ -360,7 +721,7 @@ internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
     if (detail != null) {
         val parent = if (linkedPacket == null) {
             val relatedId = detail.data.optLong("related_message_id", -1)
-            records.firstOrNull { it.isPacket && it.id == relatedId }
+            cardRecords.firstOrNull { it.isPacket && it.id == relatedId }
         } else null
         val close = {
             if (linkedPacket != null) linkedPacket = null
@@ -376,25 +737,20 @@ internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
             onPrevious = if (linkedPacket == null && openedIndex < openedMessages.lastIndex) ({ openedIndex++ }) else null,
             onNext = if (linkedPacket == null && openedIndex > 0) ({ openedIndex-- }) else null,
             onRelatedPacket = parent?.let { ({ linkedPacket = it }) },
+            linkedMessages = if (detail.type == "process_event") detail.linkedMessages(cardRecords) else emptyList(),
+            missingLinks = if (detail.type == "process_event") {
+                val expected = detail.data.optJSONArray("message_ids")?.length() ?: 0
+                expected - detail.linkedMessages(cardRecords).size
+            } else 0,
+            showPrivateFields = showPrivateFields,
+            onShowPrivateFieldsChange = {
+                RootDiagPrefs.setShowPrivateFields(context, it)
+                showPrivateFields = it
+            },
+            onOpenLinked = { linkedPacket = it },
         )
         return
     }
-    if (confirmQmdl) {
-        AlertDialog(
-            onDismissRequest = { confirmQmdl = false },
-            title = { Text(stringResource(R.string.diag_qmdl_start)) },
-            text = { Text(stringResource(R.string.diag_qmdl_description)) },
-            confirmButton = {
-                TextButton(onClick = { confirmQmdl = false; viewModel.startQmdl() }) {
-                    Text(stringResource(R.string.diag_qmdl_start))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmQmdl = false }) { Text(stringResource(android.R.string.cancel)) }
-            },
-        )
-    }
-
     Scaffold(
         topBar = {
             TitleBar(stringResource(R.string.tool_signaling_title), compact = true, onBackClick = onBack,
@@ -412,86 +768,60 @@ internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             Box(Modifier.align(Alignment.End).padding(end = 12.dp)) {
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    AppMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                         val running = status.status in setOf(RootDiagStatus.Checking, RootDiagStatus.Starting, RootDiagStatus.Running)
-                        DropdownMenuItem(
-                            text = { Text(stringResource(if (qmdl.phase == QmdlPhase.Idle) R.string.diag_qmdl_start else R.string.diag_qmdl_stop)) },
-                            enabled = qmdl.phase == QmdlPhase.Recording ||
-                                qmdl.phase == QmdlPhase.Idle && !qmdl.recovering &&
-                                    status.status == RootDiagStatus.Running &&
-                                    collectionMode == DiagRecordingPolicy.Mode.TaskRecording && exportProgress == null,
+                        AppMenuItem(
+                            title = stringResource(R.string.diag_follow_latest),
+                            trailingIcon = { Checkbox(state = ToggleableState(followLatest), onClick = null) },
+                            onClick = { menuOpen = false; followLatest = !followLatest },
+                        )
+                        AppMenuItem(
+                            title = stringResource(R.string.diag_clear_short),
+                            enabled = cardRecords.isNotEmpty(),
+                            onClick = { menuOpen = false; viewModel.clearSignaling() },
+                        )
+                        AppMenuItem(
+                            title = stringResource(R.string.diag_signal_export),
+                            enabled = cardRecords.isNotEmpty(),
                             onClick = {
                                 menuOpen = false
-                                if (qmdl.phase == QmdlPhase.Idle) confirmQmdl = true else viewModel.stopQmdl()
+                                signalingExporter.launch("wireless-signaling-${System.currentTimeMillis()}.txt")
                             },
                         )
-                        if (qmdl.hasRecording) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.diag_qmdl_export)) },
-                                enabled = qmdl.phase == QmdlPhase.Idle && !qmdl.recovering && exportProgress == null,
-                                onClick = {
-                                    menuOpen = false
-                                    chooseQmdlDestination()
-                                },
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(stringResource(if (running) R.string.diag_pause else R.string.diag_retry)) },
+                        HorizontalDivider()
+                        AppMenuItem(
+                            title = stringResource(if (running) R.string.diag_pause else R.string.diag_retry),
                             onClick = { menuOpen = false; if (running) viewModel.pause() else viewModel.retry() },
                         )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(if (showPaging) R.string.diag_hide_paging else R.string.diag_show_paging)) },
+                        AppMenuItem(
+                            title = stringResource(if (showPaging) R.string.diag_hide_paging else R.string.diag_show_paging),
                             onClick = { menuOpen = false; showPaging = !showPaging },
                         )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(if (showDiagnostics) R.string.diag_hide_diagnostics else R.string.diag_show_diagnostics)) },
+                        AppMenuItem(
+                            title = stringResource(if (showDiagnostics) R.string.diag_hide_diagnostics else R.string.diag_show_diagnostics),
                             onClick = { menuOpen = false; showDiagnostics = !showDiagnostics },
                         )
                     }
             }
             CaptureErrors(status)
-            val qmdlLabel = when (qmdl.phase) {
-                QmdlPhase.Starting -> R.string.diag_qmdl_starting
-                QmdlPhase.Stopping -> R.string.diag_qmdl_stopping
-                QmdlPhase.Recording -> R.string.diag_qmdl_recording
-                QmdlPhase.Idle -> when (qmdl.result) {
-                    QmdlResult.Saved -> R.string.diag_qmdl_saved
-                    QmdlResult.Limited -> R.string.diag_qmdl_limit
-                    QmdlResult.Interrupted -> R.string.diag_qmdl_interrupted
-                    QmdlResult.Empty -> R.string.diag_qmdl_empty
-                    QmdlResult.Error -> R.string.diag_qmdl_failed
-                    null -> null
-                }
-            }
-            if (qmdlLabel != null || exportProgress != null) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    val progress = exportProgress
-                    val error = qmdl.errorCode
-                    val label = when {
-                        progress != null -> stringResource(R.string.diag_qmdl_exporting, progress)
-                        qmdl.phase == QmdlPhase.Recording -> stringResource(R.string.diag_qmdl_recording, qmdl.packets,
-                            android.text.format.Formatter.formatShortFileSize(context, qmdl.bytes))
-                        qmdlLabel != null && error != null ->
-                            "${stringResource(qmdlLabel)} (${stringResource(R.string.diag_error_code, error)})"
-                        qmdlLabel != null && qmdl.bytes > 0 && qmdl.phase == QmdlPhase.Idle ->
-                            "${stringResource(qmdlLabel)} · ${android.text.format.Formatter.formatShortFileSize(context, qmdl.bytes)}"
-                        qmdlLabel != null -> stringResource(qmdlLabel)
-                        else -> ""
-                    }
-                    Text(label, Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (qmdl.phase == QmdlPhase.Recording) {
-                        TextButton(onClick = viewModel::stopQmdl) { Text(stringResource(R.string.diag_qmdl_stop)) }
-                    } else if (qmdl.phase == QmdlPhase.Idle && qmdl.hasRecording && !qmdl.recovering && progress == null) {
-                        TextButton(onClick = { chooseQmdlDestination() }) { Text(stringResource(R.string.diag_qmdl_export_short)) }
-                    }
-                }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                SignalListAction(stringResource(R.string.diag_workbench_signaling), Modifier.weight(1f),
+                    selected = workbench == Workbench.Signaling) { workbench = Workbench.Signaling }
+                SignalListAction(stringResource(R.string.diag_workbench_events), Modifier.weight(1f),
+                    selected = workbench == Workbench.Events) { workbench = Workbench.Events }
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                for (option in ProtocolFilter.entries) {
-                    SignalListAction(stringResource(option.label), Modifier.weight(1f), selected = filter == option) {
-                        filter = option
+                if (workbench == Workbench.Signaling) {
+                    for (option in ProtocolFilter.entries) {
+                        SignalListAction(stringResource(option.label), Modifier.weight(1f), selected = filter == option) {
+                            filter = option
+                        }
+                    }
+                } else {
+                    for (option in EventFilter.entries) {
+                        SignalListAction(stringResource(option.label), Modifier.weight(1f), selected = eventFilter == option) {
+                            eventFilter = option
+                        }
                     }
                 }
             }
@@ -499,7 +829,10 @@ internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
                 OutlinedTextField(
                     value = search, onValueChange = { search = it },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                    placeholder = { Text(stringResource(R.string.diag_search_messages)) },
+                    placeholder = {
+                        Text(stringResource(if (workbench == Workbench.Events) R.string.diag_search_events
+                        else R.string.diag_search_messages))
+                    },
                     leadingIcon = { Icon(Icons.Rounded.Search, null) },
                     trailingIcon = {
                         IconButton(onClick = { search = ""; searchOpen = false }) {
@@ -510,23 +843,13 @@ internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
                     shape = DashboardCardDefaults.smallShape,
                 )
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween) {
-                Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
-                    Text(stringResource(R.string.diag_visible_messages, visible.size),
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (status.status != RootDiagStatus.Running) Text(
-                        status.failureReason?.let { capabilityReasonText(it) } ?: stringResource(status.status.title),
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(imsStatusLine(capability.imsStatus), style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                SignalListAction(stringResource(R.string.diag_follow_latest), Modifier, selected = followLatest) {
-                    followLatest = !followLatest
-                }
-                SignalListAction(stringResource(R.string.diag_clear_short), Modifier, enabled = records.isNotEmpty()) {
-                    viewModel.clearSignaling()
-                }
+            if (status.status != RootDiagStatus.Running) {
+                Text(
+                    status.failureReason?.let { capabilityReasonText(it) } ?: stringResource(status.status.title),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             LazyColumn(
@@ -543,6 +866,8 @@ internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
                         Column(Modifier.padding(16.dp)) {
                             Text(
                                 stringResource(when {
+                                    workbench == Workbench.Events && records.none(DiagRecord::isWorkbenchEvent) ->
+                                        R.string.diag_no_events
                                     waitingForModem && status.modemWaitTimedOut -> R.string.diag_modem_wait_timed_out
                                     waitingForModem -> R.string.diag_waiting_modem_packets
                                     records.isEmpty() -> R.string.diag_no_messages
@@ -566,6 +891,123 @@ internal fun SignalingScreen(viewModel: RootDiagViewModel, onBack: () -> Unit) {
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Recording controls belong to the active test-task screen. The signaling
+ * workbench remains focused on browsing messages and events.
+ */
+@Composable
+internal fun TaskRecordingControls(viewModel: RootDiagViewModel) {
+    val status by viewModel.signal.collectAsStateWithLifecycle()
+    val qmdl by viewModel.qmdl.collectAsStateWithLifecycle()
+    val collectionMode by viewModel.collectionMode.collectAsStateWithLifecycle()
+    val exportProgress by viewModel.qmdlExportProgress.collectAsStateWithLifecycle()
+    var confirmQmdl by rememberSaveable { mutableStateOf(false) }
+    var confirmExport by rememberSaveable { mutableStateOf(false) }
+    var recordDlf by rememberSaveable { mutableStateOf(false) }
+    val qmdlExporter = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri != null) viewModel.exportRecordings(uri)
+    }
+    val canStart = qmdl.phase == QmdlPhase.Idle && !qmdl.recovering &&
+        status.status == RootDiagStatus.Running &&
+        collectionMode == DiagRecordingPolicy.Mode.TaskRecording &&
+        exportProgress == null
+    val active = qmdl.phase == QmdlPhase.Recording || qmdl.phase == QmdlPhase.Starting
+    val progress = exportProgress
+
+    AppDialog(
+        show = confirmQmdl,
+        onDismissRequest = { confirmQmdl = false },
+        title = stringResource(R.string.diag_qmdl_start),
+        confirmText = stringResource(R.string.diag_qmdl_start),
+        dismissText = stringResource(android.R.string.cancel),
+        onConfirm = {
+            confirmQmdl = false
+            viewModel.startQmdl(if (recordDlf) DiagLogFormat.Dlf else DiagLogFormat.Qmdl)
+        },
+    ) {
+        Text(stringResource(R.string.diag_qmdl_description))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            RadioButton(selected = !recordDlf, onClick = { recordDlf = false })
+            Text(stringResource(R.string.diag_qmdl_format_qmdl))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            RadioButton(selected = recordDlf, onClick = { recordDlf = true })
+            Text(stringResource(R.string.diag_qmdl_format_dlf))
+        }
+    }
+    AppDialog(
+        show = confirmExport,
+        onDismissRequest = { confirmExport = false },
+        title = stringResource(R.string.diag_export_privacy_title),
+        confirmText = stringResource(R.string.diag_qmdl_export),
+        dismissText = stringResource(android.R.string.cancel),
+        onConfirm = {
+            confirmExport = false
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
+            viewModel.prepareRecordingExport(stamp) { name -> qmdlExporter.launch(name) }
+        },
+    ) { Text(stringResource(R.string.diag_export_privacy_body)) }
+
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(
+                enabled = active || canStart,
+                onClick = { if (active) viewModel.stopQmdl() else confirmQmdl = true },
+            ) {
+                Text(stringResource(if (active) R.string.diag_qmdl_stop else R.string.diag_qmdl_start))
+            }
+            if (qmdl.hasRecording) {
+                TextButton(
+                    enabled = qmdl.phase == QmdlPhase.Idle && !qmdl.recovering && progress == null,
+                    onClick = { confirmExport = true },
+                ) {
+                    Text(
+                        if (qmdl.segments > 1) stringResource(R.string.diag_qmdl_export_count, qmdl.segments)
+                        else stringResource(R.string.diag_qmdl_export_short),
+                    )
+                }
+            }
+            if (progress != null) {
+                Text(stringResource(R.string.diag_qmdl_exporting, progress))
+            }
+        }
+        val formatName = if (qmdl.format == DiagLogFormat.Dlf) "DLF" else "QMDL"
+        val result = qmdl.result
+        if (active) {
+            Text(
+                stringResource(
+                    R.string.diag_qmdl_recording,
+                    formatName,
+                    qmdl.packets,
+                    android.text.format.Formatter.formatShortFileSize(LocalContext.current, qmdl.bytes),
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else if (result != null) {
+            Text(
+                stringResource(
+                    when (result) {
+                        QmdlResult.Saved -> R.string.diag_qmdl_saved
+                        QmdlResult.Limited -> R.string.diag_qmdl_limit
+                        QmdlResult.Interrupted -> R.string.diag_qmdl_interrupted
+                        QmdlResult.Empty -> R.string.diag_qmdl_empty
+                        QmdlResult.Error -> R.string.diag_qmdl_failed
+                    },
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -607,9 +1049,14 @@ private fun CaptureErrors(status: RootSignalState) {
 private fun MessageRow(record: DiagRecord, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.5f
-    val directionColor = when (record.direction) {
-        "UL" -> if (dark) Color(0xFF90C6FF) else Color(0xFF125FAE)
-        "DL" -> if (dark) Color(0xFF91DC9B) else Color(0xFF246B38)
+    val phase = record.data.optString("phase")
+    val directionColor = when {
+        record.type == "process_event" && phase == "failure" -> colors.error
+        record.type == "process_event" && (phase == "success" || phase == "release") ->
+            if (dark) Color(0xFF91DC9B) else Color(0xFF246B38)
+        record.type == "process_event" -> if (dark) Color(0xFF90C6FF) else Color(0xFF125FAE)
+        record.direction == "UL" -> if (dark) Color(0xFF90C6FF) else Color(0xFF125FAE)
+        record.direction == "DL" -> if (dark) Color(0xFF91DC9B) else Color(0xFF246B38)
         else -> colors.onSurface
     }
     val protocol = stringResource(record.protocol.label)
@@ -656,11 +1103,80 @@ private val packetHeaderKeys = listOf(
 )
 private val messageMetadataKeys = packetHeaderKeys.toSet() + setOf(
     "t", "type", "msg", "display_msg", "dir", "guess", "tentative", "nci_hex", "mr_status", "mr_bit",
-    "decoded_tree", "decode_incomplete", "nested_nas", "mcc", "mnc", "mnc_digits",
+    "decoded_tree", "decoded_tree_private", "ue_identity_value", "decode_incomplete", "nested_nas",
+    "mcc", "mnc", "mnc_digits",
 )
 
-private fun DiagRecord.packetHeader(): String = buildList {
+private fun DiagRecord.privateSipCallId(): String {
+    for (line in data.optString("decoded_tree_private").lineSequence()) {
+        val value = line.trim()
+        if (value.startsWith("Call-ID:", ignoreCase = true)) {
+            return value.substringAfter(':').trim()
+        }
+        if (value.startsWith("i:", ignoreCase = true)) {
+            return value.substringAfter(':').trim()
+        }
+    }
+    return ""
+}
+
+private fun JSONObject.sipCseqMethod(): String =
+    optString("method").ifBlank {
+        optString("cseq").substringAfterLast(' ').ifBlank { optString("cseq") }
+    }
+
+private fun DiagRecord.sipDetailHeader(showPrivateFields: Boolean): String = buildList {
+    add("SIP Message")
+    val status = data.optInt("status", -1)
+    val cseqNumber = data.optInt("cseq_num", -1)
+    val code = if (status >= 0) status else cseqNumber
+    if (code >= 0) add("Code: $code")
+    data.optString("transport").takeIf(String::isNotBlank)?.let { add("Protocol: ${it.uppercase(Locale.ROOT)}") }
+    if (status >= 0) add("Type: Response") else add("Type: Request")
+    add(
+        "Direction: " + when (direction) {
+            "UL" -> "UE To Network"
+            "DL" -> "Network To UE"
+            else -> direction.ifBlank { "-" }
+        },
+    )
+    data.optString("src_ip").takeIf(String::isNotBlank)?.let { add("Source: $it") }
+    data.optInt("src_port", -1).takeIf { it >= 0 }?.let { add("Source Port: $it") }
+    data.optString("dst_ip").takeIf(String::isNotBlank)?.let { add("Dest: $it") }
+    data.optInt("dst_port", -1).takeIf { it >= 0 }?.let { add("Dest Port: $it") }
+    val callId = if (showPrivateFields) privateSipCallId() else ""
+    val displayedCallId = callId.ifBlank {
+        data.optString("call_id").takeIf(String::isNotBlank)?.let { "#$it" } ?: "-"
+    }
+    add("Call-ID: $displayedCallId")
+    val method = data.sipCseqMethod().ifBlank { "-" }
+    val methodLabel = buildString {
+        append("IMS_SIP_")
+        append(method)
+        if (status >= 0) {
+            append(": ")
+            append(status)
+            data.optString("reason").takeIf(String::isNotBlank)?.let { append(" ").append(it) }
+        }
+    }
+    add("Method: $methodLabel")
+    data.optInt("len", -1).takeIf { it >= 0 }?.let { add("Length: $it B") }
+}.joinToString("\n")
+
+private fun DiagRecord.packetHeader(showPrivateFields: Boolean): String =
+    if (type == "sip") sipDetailHeader(showPrivateFields) else buildList {
     val rat = data.optString("rat")
+    val measurementReport = type == "rrc" && data.has("measResults")
+    if (measurementReport) {
+        data.opt("ver")?.let { add("Pkt Version : $it") }
+        data.opt("rrc_release")?.let { add("RRC Release Number : $it") }
+        val globalCellId = data.optLong("ncgi", 0L).takeIf { it > 0L }?.toString()
+            ?: data.optLong("nci", 0L).takeIf { it > 0L }?.toString()
+        globalCellId?.let { add("NR Cell Global ID : ${wrapPrivateValue(it, "  ")}") }
+        data.opt("pci")?.let { add("Physical Cell ID : $it") }
+        data.opt("arfcn")?.let { add("Frequency : $it") }
+        return@buildList
+    }
     if (type == "rrc") add(if (rat == "NR") "NR5G RRC OTA Packet" else "LTE RRC OTA Packet")
     for (field in packetHeaderKeys) {
         if (data.isNull(field) || (field == "ncgi" && data.has("nci"))) continue
@@ -675,13 +1191,18 @@ private fun DiagRecord.packetHeader(): String = buildList {
             })
             "nci" -> {
                 val nci = data.optLong("nci")
+                val ncgi = data.optLong("ncgi", 0L)
                 val mcc = data.optInt("mcc", -1)
                 val mnc = data.optInt("mnc", -1)
                 val plmn = if (mcc >= 0 && mnc >= 0) {
                     val digits = data.optInt("mnc_digits", 2).coerceIn(2, 3)
                     "MCC ${mcc.toString().padStart(3, '0')} MNC ${mnc.toString().padStart(digits, '0')} "
                 } else ""
-                add(String.format(Locale.ROOT, "NR Global Cell Identity: %sNCI 0x%09X", plmn, nci))
+                if (ncgi > 0L) {
+                    add("NR Global Cell Identity: ${wrapPrivateValue(ncgi.toString(), "  ")}")
+                } else {
+                    add(String.format(Locale.ROOT, "NR Global Cell Identity: %sNCI 0x%09X", plmn, nci))
+                }
             }
             "sfn_subframe" -> add(String.format(Locale.ROOT, "SFN/Subframe (raw): 0x%06X", data.optLong(field)))
             "arfcn" -> when (rat) {
@@ -708,13 +1229,56 @@ private fun DiagRecord.packetHeader(): String = buildList {
             }
         }
     }
-}.joinToString("\n")
+    }.joinToString("\n")
+
+@Composable
+private fun ProcessEventSummary(record: DiagRecord, linked: List<DiagRecord>, missing: Int,
+                                onOpen: (DiagRecord) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(processPhaseLabel(record.data.optString("phase")), style = MaterialTheme.typography.titleSmall,
+            color = colors.primary)
+        val evidence = record.data.optString("evidence")
+        if (evidence.isNotBlank()) {
+            Text("${stringResource(R.string.diag_event_evidence)}: $evidence",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        val claim = record.data.optString("non_claim")
+        if (claim.isNotBlank()) {
+            Text(processNonClaim(claim), style = MaterialTheme.typography.bodySmall, color = colors.tertiary)
+        }
+        if (record.data.has("cause")) {
+            Text("${stringResource(R.string.diag_event_evidence)} cause ${record.data.optInt("cause")}",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        for (message in linked) {
+            TextButton(onClick = { onOpen(message) }) {
+                Text(stringResource(R.string.diag_open_linked_message, message.title()))
+            }
+        }
+        if (missing > 0) {
+            Text(stringResource(R.string.diag_event_linked_missing), style = MaterialTheme.typography.bodySmall,
+                color = colors.error)
+        }
+    }
+}
 
 @Composable
 private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
                                  onPrevious: (() -> Unit)?, onNext: (() -> Unit)?,
-                                 onRelatedPacket: (() -> Unit)?) {
+                                 onRelatedPacket: (() -> Unit)?,
+                                 linkedMessages: List<DiagRecord> = emptyList(),
+                                 missingLinks: Int = 0,
+                                 showPrivateFields: Boolean,
+                                 onShowPrivateFieldsChange: (Boolean) -> Unit,
+                                 onOpenLinked: (DiagRecord) -> Unit = {}) {
     val context = LocalContext.current
+    val hasPrivateFields = record.data.optString("decoded_tree_private").isNotBlank() ||
+        record.data.optJSONArray("paging_records")?.let { records ->
+            (0 until records.length()).any {
+                records.optJSONObject(it)?.optString("ue_identity_value").orEmpty().isNotBlank()
+            }
+        } == true
     val masked = stringResource(R.string.diag_identity_masked)
     val unknownPaging = stringResource(R.string.diag_paging_unsupported)
     val noFields = stringResource(R.string.diag_no_decoded_fields)
@@ -723,20 +1287,64 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
     val estimate = stringResource(R.string.diag_estimate)
     val nasProtected = stringResource(R.string.diag_nas_protected)
     val report = record.data.optJSONObject("measResults")
-    val header = remember(record) { record.packetHeader() }
-    val body = remember(record, masked, unknownPaging, noFields, extension, partial, nasProtected) {
-        if (record.decodedTree.isNotBlank()) return@remember record.decodedTree.trimEnd()
-        val tree = record.messageTree(masked, unknownPaging, noFields, extension, partial)
+    val header = remember(record, showPrivateFields) { record.packetHeader(showPrivateFields) }
+    val body = remember(
+        record, masked, unknownPaging, noFields, extension, partial, nasProtected, showPrivateFields,
+    ) {
+        if (record.type == "process_event") return@remember ""
+        // Measurement reports have a bounded, structured renderer that also feeds
+        // the summary card. Keep it ahead of the generic decoded trees.
+        if (record.type == "rrc" && record.data.has("measResults")) {
+            return@remember record.messageTree(masked, unknownPaging, noFields, extension, partial, showPrivateFields)
+        }
+        if (record.type == "sip") {
+            if (showPrivateFields) {
+                record.data.optString("decoded_tree_private").takeIf { it.isNotBlank() }?.let {
+                    return@remember it.trimEnd()
+                }
+            }
+            val tree = sipMessageTree(record.data)
+            if (tree.isNotBlank()) return@remember tree
+        }
+        if (showPrivateFields) {
+            record.data.optString("decoded_tree_private").takeIf { it.isNotBlank() }?.let {
+                return@remember wrapPrivateValues(it.trimEnd())
+            }
+        }
+        val selectedTree = record.selectedDecodedTree(showPrivateFields)
+        if (selectedTree.isNotBlank()) {
+            val tree = selectedTree.trimEnd()
+            return@remember if (showPrivateFields) wrapPrivateValues(tree) else tree
+        }
+        val tree = record.messageTree(masked, unknownPaging, noFields, extension, partial, showPrivateFields)
         if (record.data.optJSONObject("dedicatedNAS")?.optInt("nas_security_header", 0) in setOf(2, 4, 5)) {
             "$tree\n\n$nasProtected"
         } else tree
     }
     val copied = stringResource(R.string.value_copied_to_clipboard)
+    val rawStream = remember(record) { record.rawStream() }
+    var confirmRawCopy by remember { mutableStateOf(false) }
+    val copyRaw = {
+        rawStream?.let { copyTextToClipboard(context, record.title(), it, copied, sensitive = true) }
+        Unit
+    }
+    AppDialog(
+        show = confirmRawCopy,
+        title = stringResource(R.string.diag_copy_raw),
+        onDismissRequest = { confirmRawCopy = false },
+        confirmText = stringResource(R.string.diag_copy),
+        dismissText = stringResource(android.R.string.cancel),
+        onConfirm = {
+            confirmRawCopy = false
+            copyRaw()
+        },
+    ) {
+        Text(stringResource(R.string.diag_copy_raw_private_warning))
+    }
     val protocol = stringResource(record.protocol.label)
     val heading = record.signalingHeading(protocol)
     val info = record.signalingInfo(protocol)
     val warning = if (record.data.optBoolean("decode_incomplete")) stringResource(R.string.diag_decode_incomplete) else ""
-    var showSummary by rememberSaveable(record.id) { mutableStateOf(false) }
     val blocks = remember(body) { body.lineSequence().chunked(48) { it.joinToString("\n") }.toList() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -768,7 +1376,44 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
                                 if (record.isEstimated()) DiagEstimate()
                                 if (warning.isNotBlank()) Text(warning, color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.labelMedium)
+                                if (rawStream != null) {
+                                    TextButton(onClick = {
+                                        // The raw stream cannot be masked; ask first unless private fields are already shown.
+                                        if (showPrivateFields) copyRaw() else confirmRawCopy = true
+                                    }) {
+                                        Icon(Icons.Rounded.ContentCopy, contentDescription = null)
+                                        Text(
+                                            stringResource(
+                                                if (record.rawPdu?.truncated == true) R.string.diag_copy_raw_truncated
+                                                else R.string.diag_copy_raw,
+                                            ),
+                                            modifier = Modifier.padding(start = 6.dp),
+                                        )
+                                    }
+                                }
+                                if (hasPrivateFields) {
+                                    TextButton(onClick = {
+                                        val next = !showPrivateFields
+                                        onShowPrivateFieldsChange(next)
+                                    }) {
+                                        Icon(
+                                            imageVector = if (showPrivateFields) Icons.Rounded.VisibilityOff
+                                            else Icons.Rounded.Visibility,
+                                            contentDescription = null,
+                                        )
+                                        Text(
+                                            stringResource(
+                                                if (showPrivateFields) R.string.diag_mask_private_fields
+                                                else R.string.diag_reveal_private_fields,
+                                            ),
+                                            modifier = Modifier.padding(start = 6.dp),
+                                        )
+                                    }
+                                }
                             }
+                        }
+                        if (record.type == "process_event") item("process") {
+                            ProcessEventSummary(record, linkedMessages, missingLinks, onOpenLinked)
                         }
                         if (onRelatedPacket != null) item("related") {
                             TextButton(onClick = onRelatedPacket) { Text(stringResource(R.string.diag_open_related_message)) }
@@ -778,10 +1423,14 @@ private fun MessageDetailsScreen(record: DiagRecord, onClose: () -> Unit,
                         }
                         items(blocks.size) { index -> PacketText(blocks[index]) }
                         if (report != null) item("summary") {
-                            TextButton(onClick = { showSummary = !showSummary }) {
-                                Text(stringResource(R.string.diag_report_summary))
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    stringResource(R.string.diag_report_summary),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                MeasurementReportDetails(report)
                             }
-                            if (showSummary) MeasurementReportDetails(report)
                         }
                     }
                 }
@@ -852,9 +1501,9 @@ private fun MeasurementReportCell(cell: JSONObject) {
         val values = listOf("RSRP" to "rsrp_index", "RSRQ" to "rsrq_index", "SINR" to "sinr_index")
             .mapNotNull { (metric, key) ->
                 val index = result.optInt(key, -1)
-                val value = result.reportedQuantity(key, rat)
+                val value = result.reportedQuantity(key, rat, singleReading = true)
                 when {
-                    value != null -> DiagField(metric, "$value ($index)")
+                    value != null -> DiagField(metric, "$index($value)")
                     index >= 0 -> DiagField(metric, stringResource(R.string.diag_quantity_index, index))
                     else -> null
                 }
@@ -895,13 +1544,14 @@ private fun PacketText(body: String, modifier: Modifier = Modifier) {
 
 private fun DiagRecord.messageTree(
     masked: String, unknownPaging: String, noFields: String, extension: String, partial: String,
+    showPrivateFields: Boolean,
 ): String =
     buildString {
         if (type == "rrc") {
             val channel = data.optString("ch")
             appendLine(if (channel.isBlank()) "RRC" else "$channel-Message")
             val messageName = data.optString("msg")
-            if (messageName.isNotBlank()) appendLine("  message: $messageName")
+            if (messageName.isNotBlank() && !data.has("measResults")) appendLine("  message : $messageName")
             if (channel == "PCCH" && messageName == "Paging") {
                 val records = data.optJSONArray("paging_records")
                 if (records == null) {
@@ -912,7 +1562,11 @@ private fun DiagRecord.messageTree(
                         val entry = records.getJSONObject(i)
                         appendLine("      PagingRecord ${i + 1}")
                         appendLine("        ue-Identity: ${entry.optString("ue_identity_type")}")
-                        appendLine("          $masked")
+                        val identity = entry.optString("ue_identity_value")
+                        appendLine(
+                            if (showPrivateFields && identity.isNotBlank()) "          ${wrapPrivateValue(identity, "          ")}"
+                            else "          $masked",
+                        )
                         for (key in listOf("accessType", "cn-Domain")) {
                             if (entry.has(key)) appendLine("        $key: ${entry.getString(key)}")
                         }
@@ -926,11 +1580,10 @@ private fun DiagRecord.messageTree(
             }
             val report = data.optJSONObject("measResults")
             if (report != null) {
-                val nr = data.optString("rat") == "NR"
-                val choice = if (nr) "measurementReport" else "measurementReport-r8"
-                appendLine("    criticalExtensions → $choice")
+                appendLine("  message : MeasurementReport")
+                appendLine("    criticalExtensions : MeasurementReport-IEs")
                 appendLine("      measResults")
-                appendMeasurementReport(report, "        ", nr)
+                appendMeasurementReport(report, "        ", data.optString("rat") == "NR")
                 if (report.optBoolean("partial")) appendLine("        $partial")
                 return@buildString
             }
@@ -940,50 +1593,115 @@ private fun DiagRecord.messageTree(
         }
     }.trimEnd()
 
+internal fun wrapPrivateValue(value: String, continuationPrefix: String = ""): String {
+    val prefixLength = if (value.startsWith("0x", ignoreCase = true)) 2 else 0
+    val prefix = value.take(prefixLength)
+    val content = value.drop(prefixLength)
+    return prefix + content.chunked(16).joinToString("\n$continuationPrefix")
+}
+
+private val privateValueToken = Regex("""(?i)(?<![0-9a-f])0x[0-9a-f]{17,}|(?<![0-9a-f])[0-9a-f]{17,}""")
+
+internal fun wrapPrivateValues(tree: String): String = tree.lineSequence().joinToString("\n") { line ->
+    val colon = line.indexOf(':')
+    val limited = if (colon < 0) {
+        line
+    } else {
+        val valueStart = colon + 1
+        val value = line.substring(valueStart)
+        val leadingWhitespace = value.takeWhile(Char::isWhitespace)
+        val content = value.drop(leadingWhitespace.length)
+        val continuationPrefix = line.takeWhile(Char::isWhitespace) + "  "
+        line.substring(0, valueStart) + leadingWhitespace + wrapPrivateValue(content, continuationPrefix)
+    }
+    privateValueToken.replace(limited) { match -> wrapPrivateValue(match.value) }
+}
+
 
 private fun StringBuilder.appendMeasurementReport(report: JSONObject, indent: String, nr: Boolean) {
-    appendLine("${indent}measId: ${report.optInt("measId")}")
+    appendLine("${indent}measId : ${report.optInt("measId")}")
     val servingKey = if (nr) "measResultServingMOList" else "measResultPCell"
     val serving = report.optJSONArray(servingKey)
     if (serving != null) {
         appendLine("$indent$servingKey")
         for (index in 0 until serving.length()) {
             val cell = serving.optJSONObject(index) ?: continue
-            val prefix = if (nr) "$indent    " else "$indent  "
             if (nr) {
-                appendLine("$indent  [$index]")
-                cell.opt("servCellId")?.let { appendLine("${prefix}servCellId: $it") }
-                appendLine("${prefix}measResultServingCell")
+                appendLine("$indent  MeasResultServMO")
+                val servingIndent = "$indent    "
+                cell.opt("servCellId")?.let { appendLine("${servingIndent}servCellId : $it") }
+                appendLine("${servingIndent}measResultServingCell")
+                appendReportCell(cell, "$servingIndent  ", "physCellId")
             }
-            appendReportCell(cell, if (nr) "$prefix  " else prefix, "physCellId")
+            else {
+                appendLine("$indent  MeasResultPCell")
+                appendReportCell(cell, "$indent    ", "physCellId")
+            }
         }
     }
     for ((key, pciLabel) in listOf("measResultListNR" to "physCellId",
         "measResultListEUTRA" to if (nr) "eutra-PhysCellId" else "physCellId")) {
         val neighbors = report.optJSONArray(key) ?: continue
-        appendLine("${indent}measResultNeighCells → $key")
+        appendLine("$indent${if (nr) "measResultNeighCellsNR" else "measResultNeighCellsEUTRA"}")
         for (index in 0 until neighbors.length()) {
             val cell = neighbors.optJSONObject(index) ?: continue
-            appendLine("$indent  [$index]")
+            appendLine("$indent  ${if (key == "measResultListNR") "MeasResultNR" else "MeasResultEUTRA"}")
             appendReportCell(cell, "$indent    ", pciLabel)
         }
     }
     report.optJSONObject("measResultBestNeighCell")?.let {
-        appendLine("${indent}measResultBestNeighCell")
+        appendLine("$indent MeasResultBestNeighCell")
         appendReportCell(it, "$indent  ", "physCellId")
     }
 }
 
 private fun StringBuilder.appendReportCell(cell: JSONObject, indent: String, pciLabel: String) {
-    cell.opt("physCellId")?.let { appendLine("$indent$pciLabel: $it") }
+    cell.opt("physCellId")?.let { appendLine("$indent$pciLabel : $it") }
     val rat = cell.optString("rat")
+    appendLine("${indent}measResult")
     val measurements = cell.optJSONObject("measResult")
     if (measurements != null) {
-        appendField("measResult", "measResult", measurements, indent, rat)
-    } else {
-        appendLine("${indent}measResult")
-        cell.optJSONObject("cellResults")?.let { appendField("cellResults", "cellResults", it, "$indent  ", rat) }
-        cell.optJSONObject("rsIndexResults")?.let { appendField("rsIndexResults", "rsIndexResults", it, "$indent  ", rat) }
+        appendReportQuantities(measurements, "$indent  ", rat)
+    }
+    cell.optJSONObject("cellResults")?.let { results ->
+        appendLine("$indent  cellResults")
+        for (key in listOf("resultsSSB-Cell", "resultsCSI-RS-Cell")) {
+            val values = results.optJSONObject(key) ?: continue
+            appendLine("$indent    $key")
+            appendReportQuantities(values, "$indent      ", rat)
+        }
+    }
+    cell.optJSONObject("rsIndexResults")?.let { beams ->
+        appendLine("$indent  rsIndexResults")
+        for ((listKey, indexKey, resultKey) in listOf(
+            Triple("resultsSSB-Indexes", "ssb-Index", "ssb-Results"),
+            Triple("resultsCSI-RS-Indexes", "csi-RS-Index", "csi-RS-Results"),
+        )) {
+            val list = beams.optJSONArray(listKey) ?: continue
+            appendLine("$indent    $listKey [${list.length()}]")
+            for (index in 0 until list.length()) {
+                val beam = list.optJSONObject(index) ?: continue
+                appendLine("$indent      [${index + 1}]")
+                beam.opt(indexKey)?.let { appendLine("$indent        $indexKey : $it") }
+                beam.optJSONObject(resultKey)?.let { values ->
+                    appendLine("$indent        $resultKey")
+                    appendReportQuantities(values, "$indent          ", rat)
+                }
+            }
+        }
+    }
+}
+
+private fun StringBuilder.appendReportQuantities(values: JSONObject, indent: String, rat: String) {
+    for ((label, key) in listOf(
+        "rsrp" to "rsrp_index",
+        "rsrq" to "rsrq_index",
+        "sinr" to "sinr_index",
+    )) {
+        val index = values.optInt(key, -1)
+        if (index < 0) continue
+        val quantity = values.reportedQuantity(key, rat, singleReading = true) ?: continue
+        appendLine("$indent$label : $index($quantity)")
     }
 }
 

@@ -81,6 +81,15 @@ class DeviceCapabilityTest {
     }
 
     @Test
+    fun dualSimUsesDiagWhenRecordsAreSimTagged() {
+        assertTrue(DeviceCapabilities.displayUsesDiag(2, "NR", true, simTagged = true))
+        assertTrue(DeviceCapabilities.displayUsesDiag(2, "LTE", true, simTagged = true))
+        assertFalse(DeviceCapabilities.displayUsesDiag(2, "NR", false, simTagged = true))
+        assertFalse(DeviceCapabilities.displayUsesDiag(2, "GSM", true, simTagged = true))
+        assertFalse(DeviceCapabilities.displayUsesDiag(2, "NR", true, simTagged = true, simMappingReady = false))
+    }
+
+    @Test
     fun samsungLogcatUnavailableIsNotUnregistered() {
         val items = DeviceCapabilities.imsItems(
             listOf(ImsProviderStatus("samsung_logcat", "unavailable", false, "no_samsung_ims_tags")),
@@ -108,6 +117,31 @@ class DeviceCapabilityTest {
 }
 
 class CollectorRestartPolicyTest {
+    @Test
+    fun modemRecoveryRestartsWhileARecordingIsOpen() {
+        assertEquals("restarting_collector", CollectorRestartPolicy.modemRecoveryPhase(true, 1, 0))
+        assertEquals("packets_resumed", CollectorRestartPolicy.modemRecoveryPhase(false, 1, 0))
+        assertEquals("still_stalled", CollectorRestartPolicy.modemRecoveryPhase(
+            true, CollectorRestartPolicy.MODEM_RECOVERY_CHECKS, 0,
+        ))
+    }
+
+    @Test
+    fun modemRecoveryOnlyRestartsWhenStatusOrPacketStreamIsStale() {
+        assertFalse(CollectorRestartPolicy.needsModemRecovery(true, 1_000, 2_000, 12_000))
+        assertTrue(CollectorRestartPolicy.needsModemRecovery(true, 1_000, 38_000, 36_000))
+        assertTrue(CollectorRestartPolicy.needsModemRecovery(true, 6_000, 2_000, 12_000))
+        assertTrue(CollectorRestartPolicy.needsModemRecovery(false, 1_000, 2_000, 12_000))
+        assertTrue(CollectorRestartPolicy.needsModemRecovery(true, 1_000, null, 12_000))
+    }
+
+    @Test
+    fun aShortBurstAfterRestartDoesNotPreventLaterRecovery() {
+        assertFalse(CollectorRestartPolicy.needsModemRecovery(true, 1_000, 4_000, 12_000))
+        assertTrue(CollectorRestartPolicy.needsModemRecovery(true, 1_000, 16_000, 24_000))
+        assertTrue(CollectorRestartPolicy.needsModemRecovery(true, 1_000, 4_000, 4_000))
+    }
+
     @Test
     fun doesNotRetryDeniedOrMissingLibrary() {
         assertFalse(CollectorRestartPolicy.shouldRetry(RootDiagStatus.Denied, null, false, 0))

@@ -1,0 +1,566 @@
+package com.craxiom.networksurvey.ui.rootdiag
+
+import android.app.Application
+import androidx.lifecycle.ViewModelStore
+import com.craxiom.networksurvey.db.SurveyTaskStore
+import com.craxiom.networksurvey.services.RootDiagCollectorService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.time.Duration
+import java.util.concurrent.TimeUnit
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class RootDiagBackgroundCollectionTest {
+    private val dispatcher = StandardTestDispatcher()
+    private val models = ViewModelStore()
+    private val collectors = mutableListOf<FakeCollectorProcess>()
+    private lateinit var app: Application
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(dispatcher)
+        app = RuntimeEnvironment.getApplication()
+        SimSelection.init(app)
+        SimSelection.set(app, 0, null, 0, "")
+        SimSelection.updateBindings(null)
+        RootDiagPrefs.store(app).edit().clear().putBoolean("background_collection", false).commit()
+        RootDiagCollectorService.stop(app)
+        RootDiagCollectorService.stopRequested.value = false
+    }
+
+    @After
+    fun tearDown() {
+        models.clear()
+        dispatcher.scheduler.runCurrent()
+        SurveyTaskStore.get(app).finish()
+        RootDiagCollectorService.stop(app)
+        RootDiagCollectorService.stopRequested.value = false
+        RootDiagPrefs.store(app).edit().clear().commit()
+        SimSelection.set(app, 0, null, 0, "")
+        SimSelection.updateBindings(null)
+        Dispatchers.resetMain()
+    }
+
+    private fun model(initialPackets: Int = 1, ignoreClose: Boolean = false) = RootDiagViewModel(app, dispatcher) {
+        collectors.lastOrNull()?.assertReleased()
+        FakeCollectorProcess(initialPackets, ignoreClose).also { collectors += it }
+    }.also { models.put("diag", it) }
+
+    private fun advance(millis: Long = 400) {
+        dispatcher.scheduler.runCurrent()
+        var remaining = millis
+        while (remaining > 0) {
+            val step = minOf(40L, remaining)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(step))
+            dispatcher.scheduler.advanceTimeBy(step)
+            dispatcher.scheduler.runCurrent()
+            remaining -= step
+        }
+    }
+
+    @Test
+    fun sipPublishKeepsFullDetailsAndRetransmissionsAndHonorsClear() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        val raw = "INVITE sip:100@example.invalid SIP/2.0\r\nCSeq: 1 INVITE\r\n\r\n"
+        fun emitSip(source: String, key: String = "invite") {
+            val row = JSONObject().put("type", "sip").put("src", source)
+                .put("sip_key", key).put("call_id", "test-call").put("method", "INVITE")
+            if (source == "pcap") row.put("raw_text_private", raw)
+            process.emit(row.toString())
+        }
+
+        emitSip("logcat")
+        advance(600)
+        assertEquals("logcat", model.signaling.value.single { it.type == "sip" }.source)
+
+        emitSip("pcap")
+        advance(600)
+        val complete = model.signaling.value.single { it.type == "sip" }
+        assertEquals("pcap", complete.source)
+        assertEquals(raw, complete.rawText)
+
+        emitSip("logcat")
+        emitSip("pcap")
+        advance(600)
+        val captures = model.signaling.value.filter { it.type == "sip" }
+        assertEquals(2, captures.size)
+        assertTrue(captures.all { it.source == "pcap" && it.rawText == raw })
+
+        model.clearSignaling()
+        advance(600)
+        assertTrue(model.signaling.value.isEmpty())
+        emitSip("pcap", "new-invite")
+        advance(600)
+        assertEquals("new-invite", model.signaling.value.single { it.type == "sip" }.data.optString("sip_key"))
+    }
+
+    @Test
+    fun collectorBurstAcrossReadChunksKeepsSipOrderAndDetails() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        val expected = (0 until 200).map { index ->
+            "INVITE sip:$index@example.invalid SIP/2.0\r\nCSeq: $index INVITE\r\n\r\n"
+        }
+        for ((index, raw) in expected.withIndex()) {
+            if (index % 11 == 0) process.emit("{malformed-json")
+            process.emit(JSONObject().put("type", "sip").put("src", "pcap")
+                .put("sip_key", "burst-$index").put("call_id", "burst-call-$index")
+                .put("method", "INVITE").put("raw_text_private", raw).toString())
+        }
+        process.heartbeat(packets = 200)
+        advance(2_000)
+
+        val messages = model.signaling.value.asReversed().filter { it.type == "sip" }
+        assertEquals(expected, messages.map { it.rawText })
+        assertEquals((0 until 200).map { "burst-$it" }, messages.map { it.data.optString("sip_key") })
+        assertTrue(model.signal.value.hasModemPackets)
+        assertEquals(1, collectors.size)
+    }
+
+    @Test
+    fun sameBearerOnTwoSimsSurvivesTheOtherSimsRelease() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        for (sim in 1..2) {
+            process.emit("""{"type":"nas_pdu","rat":"LTE","sim":$sim,"ebi":5,"apn":"data$sim","qci":9}""")
+            process.emit("""{"type":"nas_qos","rat":"LTE","sim":$sim,"ebi":6,"linked_ebi":5,"qci":1}""")
+        }
+        advance(1000)
+        assertEquals(4, model.signal.value.records.count { it.type in setOf("nas_pdu", "nas_qos") })
+        process.emit("""{"type":"nas_release","rat":"LTE","sim":2,"ebi":5}""")
+        advance(1000)
+        val remaining = model.signal.value.records.filter { it.type in setOf("nas_pdu", "nas_qos") }
+        assertEquals(2, remaining.size)
+        assertTrue(remaining.all { it.data.diagSim() == 1 })
+        assertEquals("data1", remaining.first { it.type == "nas_pdu" }.data.optString("apn"))
+    }
+
+    @Test
+    fun sessionModificationAndDeregistrationStayOnTheirOwnSim() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        for (sim in 1..2) {
+            process.emit("""{"type":"nas_pdu","rat":"NR","sim":$sim,"psi":1,"dnn":"data$sim","ambr_dl_mbps":100}""")
+        }
+        process.emit("""{"type":"nas_pdu","rat":"NR","sim":1,"psi":1,"dnn":"","modified":true,"ambr_dl_mbps":200}""")
+        advance(1000)
+        val sessions = model.signal.value.records.filter { it.type == "nas_pdu" }
+        assertEquals(2, sessions.size)
+        assertEquals("data1", sessions.single { it.data.diagSim() == 1 }.data.optString("dnn"))
+        assertEquals(100, sessions.single { it.data.diagSim() == 2 }.data.optInt("ambr_dl_mbps"))
+        process.emit("""{"type":"nas_mm","rat":"NR","sim":1,"state":"Deregistered"}""")
+        advance(1000)
+        assertEquals(2, model.signal.value.records.single { it.type == "nas_pdu" }.data.diagSim())
+    }
+
+    @Test
+    fun unknownModemSessionsNeverReplaceOrReleaseVerifiedSubscriptions() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        for (sim in 1..2) {
+            process.emit("""{"type":"nas_pdu","rat":"LTE","sim":$sim,"dci_source":"tagged","dci_extended":true,"subscription_id":$sim,"ebi":5,"apn":"data$sim","qci":9}""")
+        }
+        process.emit("""{"type":"nas_pdu","rat":"LTE","sim":0,"dci_source":"untagged","ebi":5,"apn":"unknown","qci":9}""")
+        advance(1000)
+        val before = model.signal.value.records.filter { it.type == "nas_pdu" }
+        assertEquals(setOf(0, 1, 2), before.map { it.data.diagSim() }.toSet())
+        assertEquals("data1", before.single { it.data.diagSim() == 1 }.data.optString("apn"))
+        process.emit("""{"type":"nas_release","rat":"LTE","sim":0,"dci_source":"untagged","ebi":5}""")
+        advance(1000)
+        val after = model.signal.value.records.filter { it.type == "nas_pdu" }
+        assertEquals(setOf(1, 2), after.map { it.data.diagSim() }.toSet())
+        assertEquals("data1", after.single { it.data.diagSim() == 1 }.data.optString("apn"))
+        assertEquals("data2", after.single { it.data.diagSim() == 2 }.data.optString("apn"))
+    }
+
+    @Test
+    fun replacingSubscriptionClearsOldRadioStateWithoutRestartingTheCollector() {
+        SimSelection.set(app, 1, 11, 2, "0:11,1:22")
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        process.emit("""{"type":"status","state":"running","pkts":10,"dci_sim1_pkts":10,"dci_sim2_pkts":0}""")
+        process.emit("""{"type":"serving","rat":"LTE","sim":1,"pci":10,"arfcn":100,"rsrp":-90,"seen_age_ms":0}""")
+        process.emit("""{"type":"nas_pdu","rat":"LTE","sim":1,"ebi":5,"apn":"old-card"}""")
+        advance(600)
+        assertTrue(model.signal.value.records.any { it.type == "serving" })
+        val epoch = SimSelection.target.value.epoch
+        SimSelection.set(app, 1, 12, 2, "0:12,1:22")
+        advance(600)
+        assertTrue(model.signal.value.records.isEmpty())
+        assertTrue(model.signal.value.subscriptionEpoch > epoch)
+        process.emit("""{"type":"status","state":"running","pkts":10,"dci_sim1_pkts":10,"dci_sim2_pkts":0}""")
+        process.emit("""{"type":"serving","rat":"LTE","sim":1,"pci":10,"arfcn":100,"rsrp":-90,"seen_age_ms":10000}""")
+        advance(600)
+        assertTrue(model.signal.value.records.none { it.type == "serving" })
+        assertEquals(null, model.signal.value.simReception[1]?.lastPacketAt)
+        process.emit("""{"type":"serving","rat":"LTE","sim":1,"pci":20,"arfcn":200,"rsrp":-80,"seen_age_ms":0}""")
+        advance(600)
+        assertEquals(20, model.signal.value.records.single { it.type == "serving" }.data.optInt("pci"))
+        assertEquals(1, collectors.size)
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+    }
+
+    @Test
+    fun lteRarCacheIsIsolatedAndClearedOnlyForTheChangingSim() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        for (sim in 1..2) {
+            process.emit("""{"type":"lte_rach","src":"0xB168","t":1000,"rat":"LTE","sim":$sim,"pci":10,"arfcn":0,"ta":$sim}""")
+        }
+        advance(1000)
+        assertEquals(2, model.signal.value.records.count { it.type == "lte_rach" })
+        process.emit("""{"type":"cell_change","rat":"LTE","sim":1,"to_pci":11,"to_arfcn":100}""")
+        advance(1000)
+        assertEquals(2, model.signal.value.records.single { it.type == "lte_rach" }.data.diagSim())
+    }
+
+    @Test
+    fun legacyDisabledPreferenceDoesNotStopLiveListeningWhenActivityLeaves() {
+        val model = model()
+        model.enterForeground()
+        assertTrue(RootDiagCollectorService.isMaintained)
+
+        model.leaveForeground()
+        advance()
+
+        assertEquals(DiagRecordingPolicy.Mode.LiveView, model.collectionMode.value)
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+        assertTrue(RootDiagCollectorService.isMaintained)
+        assertEquals(QmdlPhase.Idle, model.qmdl.value.phase)
+        assertFalse(model.qmdl.value.hasRecording)
+        assertTrue(collectors.single().commands.isEmpty())
+    }
+
+    @Test
+    fun manualPauseSurvivesActivityAndOverlayPreferenceChangesUntilExplicitRetry() {
+        val model = model()
+        model.enterForeground()
+        model.pause()
+        model.leaveForeground()
+        model.enterForeground()
+        model.onCollectionPreferenceChanged()
+        advance()
+
+        assertEquals(DiagRecordingPolicy.Mode.Idle, model.collectionMode.value)
+        assertFalse(RootDiagCollectorService.isMaintained)
+        assertEquals(QmdlPhase.Idle, model.qmdl.value.phase)
+
+        model.retry()
+        advance()
+
+        assertEquals(DiagRecordingPolicy.Mode.LiveView, model.collectionMode.value)
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+        assertTrue(RootDiagCollectorService.isMaintained)
+        assertEquals(QmdlPhase.Idle, model.qmdl.value.phase)
+    }
+
+    @Test
+    fun screenLockDoesNotResetOrCancelACollectorThatIsStillAlive() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        RootDiagCollectorService.stop(app)
+        assertFalse(RootDiagCollectorService.isMaintained)
+
+        model.leaveForeground()
+        advance()
+
+        assertEquals(DiagRecordingPolicy.Mode.LiveView, model.collectionMode.value)
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+        assertTrue(process.isAlive)
+
+        model.enterForeground()
+        advance()
+
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+        assertEquals(DiagRecordingPolicy.Mode.LiveView, model.collectionMode.value)
+        assertTrue(process.isAlive)
+        assertEquals(1, collectors.size)
+    }
+
+    @Test
+    fun foregroundEntryRestartsOnlyAfterTheCollectorProcessIsGone() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val previous = collectors.single()
+        previous.exit()
+
+        model.enterForeground()
+        assertEquals(1, collectors.size)
+        advance()
+        previous.assertReleased()
+
+        advance(CollectorRestartPolicy.delayMs(0))
+        assertEquals(2, collectors.size)
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+    }
+
+    @Test
+    fun malformedCollectorLineDoesNotStopLaterStatusUpdates() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+
+        process.emit("{malformed-json")
+        process.heartbeat(packets = 2)
+        advance()
+
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+        assertTrue(model.signal.value.hasModemPackets)
+    }
+
+    @Test
+    fun pauseStillStopsAnAliveCollector() {
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+
+        model.pause()
+        advance()
+
+        assertEquals(DiagRecordingPolicy.Mode.Idle, model.collectionMode.value)
+        process.assertReleased()
+        assertEquals(1, collectors.size)
+    }
+
+    @Test
+    fun immediateRetryStartsOnlyAfterThePausedCollectorCloses() {
+        val model = model()
+        model.enterForeground()
+        advance()
+
+        model.pause()
+        model.retry()
+        assertEquals(1, collectors.size)
+
+        advance()
+        assertEquals(2, collectors.size)
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+    }
+
+    @Test
+    fun silentReconnectReleasesThePreviousCollectorBeforeStartingAnother() {
+        val model = model(initialPackets = 0)
+        model.enterForeground()
+        advance(10_000)
+        collectors.single().heartbeat(packets = 0)
+        advance(10_400)
+        assertTrue(model.signal.value.modemWaitTimedOut)
+
+        model.reconnectSilentCollector()
+        assertEquals(1, collectors.size)
+        advance()
+
+        assertEquals(2, collectors.size)
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+        assertFalse(model.signal.value.modemWaitTimedOut)
+    }
+
+    @Test
+    fun retryWhileStoppingQmdlWaitsForTheAcknowledgmentAndArchivesTheRecording() {
+        val task = SurveyTaskStore.get(app).start("QMDL test", needLog = false)
+        val model = model()
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+        assertTrue(process.commands.isEmpty())
+
+        model.startQmdl()
+        advance()
+        assertEquals("Q", process.commands.toString())
+        val recordingDir = File(app.noBackupFilesDir, "qmdl")
+        val active = File(recordingDir, DiagRecordingSession.ACTIVE_NAME)
+        val archived = File(recordingDir, "${task.id}.qmdl")
+        val samples = byteArrayOf(1, 2, 3)
+        assertTrue(active.isFile)
+        active.writeBytes(samples)
+        process.emit("""{"type":"qmdl","state":"recording","packets":1,"bytes":3}""")
+        advance()
+        assertEquals(QmdlPhase.Recording, model.qmdl.value.phase)
+
+        model.pause()
+        model.retry()
+        advance()
+
+        assertEquals("QS", process.commands.toString())
+        assertEquals(QmdlPhase.Stopping, model.qmdl.value.phase)
+        assertEquals(1, collectors.size)
+        assertTrue(process.isAlive)
+        assertTrue(active.isFile)
+        assertFalse(archived.exists())
+
+        process.emit("""{"type":"qmdl","state":"stopped","packets":1,"bytes":3}""")
+        advance()
+
+        assertEquals(2, collectors.size)
+        assertEquals(QmdlPhase.Idle, model.qmdl.value.phase)
+        assertEquals(QmdlResult.Saved, model.qmdl.value.result)
+        assertTrue(model.qmdl.value.hasRecording)
+        assertFalse(active.exists())
+        assertTrue(samples.contentEquals(archived.readBytes()))
+    }
+
+    @Test
+    fun lingeringProcessExitFinalizesQmdlAndHonorsRetryRequestedWhileItWasAlive() {
+        val task = SurveyTaskStore.get(app).start("Lingering QMDL", needLog = false)
+        val model = model(ignoreClose = true)
+        model.enterForeground()
+        advance()
+        val process = collectors.single()
+
+        model.startQmdl()
+        advance()
+        process.emit("""{"type":"qmdl","state":"recording","packets":1,"bytes":3}""")
+        advance()
+        assertEquals(QmdlPhase.Recording, model.qmdl.value.phase)
+
+        val recordingDir = File(app.noBackupFilesDir, "qmdl")
+        val active = File(recordingDir, DiagRecordingSession.ACTIVE_NAME)
+        val archived = File(recordingDir, "${task.id}.qmdl")
+        val samples = byteArrayOf(4, 5, 6)
+        active.writeBytes(samples)
+        process.failReads()
+        advance()
+
+        assertTrue(process.isAlive)
+        assertTrue(model.qmdl.value.recovering)
+        assertTrue(active.isFile)
+        assertFalse(archived.exists())
+
+        model.retry()
+        process.exit()
+        advance(CollectorRestartPolicy.delayMs(0))
+
+        assertEquals(2, collectors.size)
+        assertEquals(QmdlPhase.Idle, model.qmdl.value.phase)
+        assertEquals(QmdlResult.Interrupted, model.qmdl.value.result)
+        assertTrue(model.qmdl.value.hasRecording)
+        assertFalse(active.exists())
+        assertTrue(samples.contentEquals(archived.readBytes()))
+        assertEquals(RootDiagStatus.Running, model.signal.value.status)
+    }
+}
+
+private class FakeCollectorProcess(initialPackets: Int, private val ignoreClose: Boolean = false) : Process() {
+    var commands = StringBuilder()
+        private set
+    private var running = true
+    private var stdinClosed = false
+    private var stdoutClosed = false
+    private var waitedForExit = false
+    private var failReads = false
+    private val queue = ArrayDeque<Byte>()
+
+    private val stdin = object : OutputStream() {
+        override fun write(b: Int) {
+            check(!stdinClosed)
+            commands.append(b.toChar())
+        }
+
+        override fun close() {
+            stdinClosed = true
+            if (!ignoreClose) exit()
+        }
+    }
+
+    private val stdout = object : InputStream() {
+        override fun available(): Int {
+            if (failReads) throw IOException("simulated collector read failure")
+            return queue.size
+        }
+
+        override fun read(): Int {
+            check(!stdoutClosed)
+            return queue.removeFirstOrNull()?.toInt()?.and(0xff) ?: -1
+        }
+
+        override fun close() {
+            stdoutClosed = true
+        }
+    }
+
+    init {
+        heartbeat(initialPackets)
+    }
+
+    fun heartbeat(packets: Int) = emit("""{"type":"status","state":"running","pkts":$packets}""")
+
+    fun emit(json: String) {
+        for (byte in "$json\n".toByteArray()) queue.addLast(byte)
+    }
+
+    fun exit() {
+        running = false
+    }
+
+    fun failReads() {
+        failReads = true
+    }
+
+    fun assertReleased() {
+        assertFalse(isAlive)
+        assertTrue(stdinClosed)
+        assertTrue(stdoutClosed)
+        assertTrue(waitedForExit)
+    }
+
+    override fun isAlive(): Boolean = running
+    override fun destroy() {
+        if (!ignoreClose) exit()
+    }
+
+    override fun destroyForcibly(): Process {
+        if (!ignoreClose) exit()
+        return this
+    }
+    override fun getOutputStream(): OutputStream = stdin
+    override fun getInputStream(): InputStream = stdout
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+    override fun waitFor(): Int = error("Collector shutdown must use a bounded wait")
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean {
+        waitedForExit = true
+        return !isAlive
+    }
+    override fun exitValue(): Int = if (isAlive) throw IllegalThreadStateException() else 0
+}

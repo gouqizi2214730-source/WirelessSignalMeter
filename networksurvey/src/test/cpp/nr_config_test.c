@@ -5,6 +5,7 @@
 int snprintf(char *, size_t, const char *, ...);
 int _vsnprintf(char *, size_t, const char *, va_list);
 int strcmp(const char *, const char *);
+void *memset(void *, int, size_t);
 double log10(double);
 #define vsnprintf _vsnprintf
 
@@ -18,8 +19,33 @@ static char output[8192];
 static void emit_locked(const char *line) { snprintf(output, sizeof(output), "%s", line); }
 static void layout_seen(uint16_t code, uint32_t ver, const uint8_t *b, int n) {}
 static void unknown_layout(uint16_t code, uint32_t ver, const uint8_t *b, int n, const char *why) {}
+static void layout_variant(uint16_t code, uint32_t ver, int blen, int records) {}
 
+static int g_cur_sim, g_sim_tags, g_in_rec;
+#include "../../main/cpp/diag_queue.h"
 #include "nr_config_under_test.inc"
+#include "diag_serving_under_test.inc"
+
+__declspec(dllexport) const char *nr_source_feed(int sim, int negotiated, int snapshot) {
+    g_cur_sim = diag_sim_state(sim);
+    g_sim_tags = negotiated;
+    clock_ms = 1000;
+    output[0] = 0;
+    if (snapshot) {
+        const struct serving serving = {
+            .rat = "LTE", .pci = 42, .arfcn = 1750, .t_seen = 1000,
+            .tac = -1, .mcc = -1, .mnc = -1,
+        };
+        emit_serving_locked(&serving);
+    } else {
+        g_in_rec = 1;
+        struct jb j;
+        jb_init(&j, "lte_cell");
+        jb_emit(&j);
+        g_in_rec = 0;
+    }
+    return output;
+}
 
 static struct { int pci; long arfcn; } g_nr = { 0, 627264 };
 static int primary_calls;
@@ -29,6 +55,7 @@ static void emit_nr_snr(const char *source, uint32_t version, int pci, long arfc
 }
 
 #include "nr_snr_under_test.inc"
+#include "nr_pdsch_under_test.inc"
 
 static void put_le(uint8_t *p, uint32_t v, int bytes) {
     for (int i = 0; i < bytes; i++) p[i] = (uint8_t)(v >> (8 * i));
@@ -60,7 +87,8 @@ __declspec(dllexport) const char *nr_config_feed(int count, int tail_pci_delta, 
 __declspec(dllexport) const char *nr_ca_feed(int version, int count, int length_delta, int fault) {
     uint8_t b[24 + 17 * 24 + 1] = { 0 };
     put_le(b, (uint32_t)version, 4);
-    b[version == 0x20003 ? 5 : 9] = (uint8_t)count;
+    int count_at = version == 0x20003 ? 5 : 9;
+    b[count_at] = (uint8_t)count;
     for (int i = 0; i < count; i++) {
         uint8_t *c = b + 24 + i * 24;
         c[0] = (uint8_t)i;
@@ -78,9 +106,54 @@ __declspec(dllexport) const char *nr_ca_feed(int version, int count, int length_
         case 3: put_le(secondary + 4, 4, 2); break;
         case 4: put_le(secondary + 16, 65535, 2); break;
         case 5: put_le(secondary + 8, 0, 4); break;
+        case 6: b[count_at] = 1; break;
+        case 7: b[count_at] = 0; break;
+        case 8: b[count_at] = 1; secondary[0] = 0; break;
+        case 9: b[count_at] = 1; put_le(secondary + 8, 0, 4); break;
+        case 10: b[24 + 8 * 24] = 1; break; /* non-zero trailing slot beyond count */
     }
     output[0] = 0;
     parse_nr_b9a7(b, 24 + count * 24 + length_delta);
+    return output;
+}
+
+__declspec(dllexport) const char *nr_pdsch_feed(int version, int count, int rows,
+        int length_delta, int fault, int sequence, int64_t now) {
+    uint8_t b[28 + 9 * 72 + 1] = { 0 };
+    int header = version == 0x20002 ? 28 : 20;
+    put_le(b, (uint32_t)version, 4);
+    if (version == 0x20002) b[15] = (uint8_t)count;
+    else if (version == 0x30000) b[8] = (uint8_t)(count << 4);
+    else b[7] = (uint8_t)count;
+    for (int i = 0; i < rows; i++) {
+        uint8_t *p = b + header + i * 72;
+        int scale = sequence + 1;
+        put_le(p, (uint32_t)i | (version == 0x30001 ? 0x10000u : 0), 4);
+        put_le(p + 4, (uint32_t)(1000 * scale), 4);
+        put_le(p + 8, (uint32_t)(100 * scale), 4);
+        put_le(p + 12, (uint32_t)(90 * scale), 4);
+        put_le(p + 16, (uint32_t)(10 * scale), 4);
+        put_le(p + 20, (uint32_t)(5 * scale), 4);
+        put_le(p + 32, (uint32_t)((1000 + 100 * i) * scale), 4);
+        put_le(p + 40, (uint32_t)(200 * scale), 4);
+        put_le(p + 48, (uint32_t)((1200 + 100 * i) * scale), 4);
+        put_le(p + 56, (uint32_t)(100 * scale), 4);
+    }
+    uint8_t *secondary = b + header + 72;
+    switch (fault) {
+        case 1: secondary[0] = 0; break;
+        case 2: secondary[0] = 8; break;
+        case 3: put_le(secondary + 32, 9999, 4); break;
+        case 4: put_le(secondary + 40, 0, 4); break;
+    }
+    if (!sequence) {
+        memset(g_pd_prev, 0, sizeof(g_pd_prev));
+        memset(g_pd_base, 0, sizeof(g_pd_base));
+        g_pd_t = 0;
+    }
+    output[0] = 0;
+    clock_ms = now;
+    parse_nr_b888(b, header + rows * 72 + length_delta);
     return output;
 }
 

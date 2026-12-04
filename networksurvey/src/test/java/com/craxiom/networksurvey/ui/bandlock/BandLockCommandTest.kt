@@ -2,6 +2,7 @@ package com.craxiom.networksurvey.ui.bandlock
 
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -100,11 +101,11 @@ class BandLockCommandTest {
             BandLockOutcome(0, "RESULT restart_sent\n"), BandLockOutcome(2, ""), BandLockOutcome(0, "RESULT accepted\n"),
         ))
         val result = BandLockCommand.apply(LockRadio.Nr, LockTarget.Frequency, "", "627264", "", 30)
-            .executeWithMode(pause = { steps.add("wait $it") }) {
+            .executeWithMode(pause = { steps.add("wait $it") }, onModemRestartRequested = { steps.add("recover") }) {
                 steps.add(it.arguments.joinToString(" "))
                 outcomes.removeFirst()
             }
-        assertEquals(listOf("nr-freq 627264 30", "wait 5000", "mode nr", "wait 2000", "mode nr"), steps)
+        assertEquals(listOf("nr-freq 627264 30", "recover", "wait 5000", "mode nr", "wait 2000", "mode nr"), steps)
         assertEquals(true, result.modeConfirmed)
     }
 
@@ -113,7 +114,6 @@ class BandLockCommandTest {
         val lock = BandLockCommand.apply(LockRadio.Nr, LockTarget.Bands, "78", "", "", 30)
         val scenarios = listOf(
             lock to BandLockOutcome(1, "RESULT restart_sent\n"),
-            BandLockCommand.restore(LockRadio.Nr, LockTarget.Bands) to BandLockOutcome(0, "RESULT restart_sent\n"),
             BandLockCommand.console("nr-band 78") to BandLockOutcome(0, "RESULT restart_sent\n"),
         )
         for ((command, outcome) in scenarios) {
@@ -125,6 +125,43 @@ class BandLockCommandTest {
             assertEquals(listOf(command), commands)
             assertEquals(null, result.modeConfirmed)
         }
+    }
+
+    @Test
+    fun restoreReturnsToAutomaticModeAfterTheModemRestart() = runBlocking {
+        val restore = BandLockCommand.restore(LockRadio.Nr, LockTarget.Bands)
+        val commands = mutableListOf<List<String>>()
+        val result = restore.executeWithMode(
+            pause = { if (it != 5_000L) error("Unexpected wait $it") },
+            onModemRestartRequested = {},
+        ) {
+            commands += it.arguments
+            if (it == restore) BandLockOutcome(0, "RESULT restart_sent\n")
+            else BandLockOutcome(0, "RESULT accepted\n")
+        }
+        assertEquals(listOf(listOf("nr-band-restore"), listOf("mode", "auto")), commands)
+        assertEquals(true, result.modeConfirmed)
+    }
+
+    @Test
+    fun restoreDoesNotConfirmWhenAutomaticModeIsRejected() = runBlocking {
+        val restore = BandLockCommand.restore(LockRadio.Nr, LockTarget.Bands)
+        val result = restore.executeWithMode(
+            pause = {},
+            onModemRestartRequested = {},
+        ) {
+            if (it == restore) BandLockOutcome(0, "RESULT accepted\n")
+            else BandLockOutcome(7, "No recognized modem acknowledgement.\n")
+        }
+        assertEquals(false, result.modeConfirmed)
+    }
+
+    @Test
+    fun unverifiedBaselineIsNotAWriteOrRestart() {
+        val outcome = BandLockOutcome(1, "RESULT baseline_unverified\n")
+        assertTrue(outcome.baselineUnverified)
+        assertFalse(outcome.accepted)
+        assertFalse(outcome.restartRequested)
     }
 
     @Test
@@ -154,5 +191,80 @@ class BandLockCommandTest {
         }
         assertEquals(6, modeAttempts)
         assertEquals(false, result.modeConfirmed)
+    }
+
+    @Test
+    fun qmiModeCommandBuildsExpectedArguments() {
+        assertEquals(listOf("mode", "auto"), QmiLockCommand.mode(LockNetworkMode.Auto))
+        assertEquals(listOf("mode", "lte"), QmiLockCommand.mode(LockNetworkMode.Lte))
+        assertEquals(listOf("mode", "nr"), QmiLockCommand.mode(LockNetworkMode.Nr))
+    }
+
+    @Test
+    fun prefersQmiModeAfterLockAndSkipsDiagModeWhenQmiSucceeds() = runBlocking {
+        val diagCommands = mutableListOf<List<String>>()
+        val qmiModes = mutableListOf<LockNetworkMode>()
+        val result = BandLockCommand.apply(LockRadio.Nr, LockTarget.Bands, "1", "", "", 30)
+            .executeWithMode(
+                pause = {},
+                executeQmiMode = { mode ->
+                    qmiModes.add(mode)
+                    QmiLockOutcome(0, "VERDICT ok\n", "ok", reachable = true)
+                },
+            ) {
+                diagCommands.add(it.arguments)
+                BandLockOutcome(0, "RESULT restart_sent\n")
+            }
+        assertEquals(listOf(listOf("nr-band", "1")), diagCommands)
+        assertEquals(listOf(LockNetworkMode.Nr), qmiModes)
+        assertEquals(true, result.modeConfirmed)
+    }
+
+    @Test
+    fun fallsBackToDiagModeWhenQmiModeFailsAfterLock() = runBlocking {
+        val diagCommands = mutableListOf<List<String>>()
+        val qmiModes = mutableListOf<LockNetworkMode>()
+        val diagOutcomes = ArrayDeque(listOf(
+            BandLockOutcome(0, "RESULT restart_sent\n"),
+            BandLockOutcome(2, ""),
+            BandLockOutcome(0, "RESULT accepted\n"),
+        ))
+        val result = BandLockCommand.apply(LockRadio.Nr, LockTarget.Bands, "78", "", "", 30)
+            .executeWithMode(
+                pause = {},
+                executeQmiMode = { mode ->
+                    qmiModes.add(mode)
+                    QmiLockOutcome(1, "QMI mode qmi_error=3\nVERDICT rejected\n", "rejected", reachable = true, errorCode = 3)
+                },
+            ) {
+                diagCommands.add(it.arguments)
+                diagOutcomes.removeFirst()
+            }
+        assertEquals(listOf(LockNetworkMode.Nr), qmiModes)
+        assertEquals(listOf(listOf("nr-band", "78"), listOf("mode", "nr"), listOf("mode", "nr")), diagCommands)
+        assertEquals(true, result.modeConfirmed)
+    }
+
+    @Test
+    fun standaloneModePrefersQmiAndFallsBackToDiagWhenUnavailable() = runBlocking {
+        val diagCalls = mutableListOf<List<String>>()
+        val ok = BandLockCommand.mode(LockNetworkMode.Nr).executeWithMode(
+            executeQmiMode = { QmiLockOutcome(0, "VERDICT ok\n", "ok", reachable = true) },
+        ) {
+            diagCalls.add(it.arguments)
+            BandLockOutcome(0, "RESULT accepted\n")
+        }
+        assertTrue(ok.outcome.accepted)
+        assertEquals(null, ok.modeConfirmed)
+        assertTrue(diagCalls.isEmpty())
+
+        val fallback = BandLockCommand.mode(LockNetworkMode.Auto).executeWithMode(
+            executeQmiMode = { QmiLockOutcome(3, "QMI mode fail=lookup\n", "unavailable", reachable = false) },
+        ) {
+            diagCalls.add(it.arguments)
+            BandLockOutcome(0, "RESULT accepted\n")
+        }
+        assertTrue(fallback.outcome.accepted)
+        assertEquals(listOf(listOf("mode", "auto")), diagCalls)
     }
 }

@@ -26,13 +26,17 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
+import top.yukonga.miuix.kmp.basic.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,11 +65,21 @@ import com.baidu.mapapi.map.TextureMapView
 import com.baidu.mapapi.model.LatLng
 import com.baidu.mapapi.model.LatLngBounds
 import com.craxiom.networksurvey.R
+import com.craxiom.networksurvey.ui.common.AppDialog
+import com.craxiom.networksurvey.ui.common.AppMenu
+import com.craxiom.networksurvey.ui.common.AppMenuItem
+import top.yukonga.miuix.kmp.basic.Scaffold
 import com.craxiom.networksurvey.db.MapPointDbHelper
 import com.craxiom.networksurvey.db.SurveyTaskStore
+import com.craxiom.networksurvey.db.existingTaskForMapTracking
+import com.craxiom.networksurvey.db.recallSurveyLocationMode
 import com.craxiom.networksurvey.db.toJson
+import com.craxiom.networksurvey.model.SurveyLocationMode
 import com.craxiom.networksurvey.model.SurveyTask
+import com.craxiom.networksurvey.ui.CqtFloorPlanPanel
 import com.craxiom.networksurvey.ui.SurveyTaskBar
+import com.craxiom.networksurvey.ui.rootdiag.RootDiagViewModel
+import com.craxiom.networksurvey.ui.rootdiag.TaskRecordingControls
 import com.craxiom.networksurvey.ui.main.appbar.TitleBar
 import com.craxiom.networksurvey.util.CoordConverter
 import com.craxiom.networksurvey.util.SignalGrade
@@ -84,7 +98,7 @@ import kotlin.math.floor
 import kotlin.math.roundToInt
 
 @Composable
-internal fun RoadCoverageScreen(onBack: () -> Unit) {
+internal fun RoadCoverageScreen(rootDiag: RootDiagViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val points = remember(context) { MapPointDbHelper.getInstance(context) }
@@ -100,9 +114,12 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
     var imported by remember { mutableStateOf(false) }
     var limited by remember { mutableStateOf(false) }
     var tracking by remember { mutableStateOf(MapTrack.isEnabled(context)) }
+    var locationMode by remember { mutableStateOf<SurveyLocationMode?>(null) }
+    var floorPlanVisible by remember { mutableStateOf(true) }
     var replayTaskId by remember { mutableStateOf<String?>(null) }
     var taskHistory by remember { mutableStateOf<List<SurveyTask>>(emptyList()) }
     var chooseTask by remember { mutableStateOf(false) }
+    var replayMenu by remember { mutableStateOf(false) }
     var timeline by remember { mutableStateOf(false) }
     var links by remember { mutableStateOf<List<RoadEventLink>>(emptyList()) }
     var eventLimited by remember { mutableStateOf(false) }
@@ -154,6 +171,12 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
         eventRefresh++
     }
     LaunchedEffect(points) { loadSaved() }
+    LaunchedEffect(context) {
+        val repository = withContext(Dispatchers.IO) { SurveyTaskStore.get(context) }
+        repository.active.collect { next ->
+            locationMode = next?.let { withContext(Dispatchers.IO) { recallSurveyLocationMode(context, it.id) } }
+        }
+    }
     LaunchedEffect(timeline, replayTaskId, imported) {
         if (!timeline || imported) return@LaunchedEffect
         try {
@@ -277,11 +300,22 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = { TitleBar(stringResource(R.string.tool_road_coverage_title), compact = true, onBackClick = onBack) },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             SurveyTaskBar()
+            TaskRecordingControls(rootDiag)
+            HorizontalDivider()
+            if (locationMode == SurveyLocationMode.CQT && floorPlanVisible) {
+                CqtFloorPlanPanel(Modifier.weight(1f).fillMaxWidth(), onShowReplay = { floorPlanVisible = false })
+            } else {
+            if (locationMode == SurveyLocationMode.CQT) {
+                TextButton(onClick = { floorPlanVisible = true }, modifier = Modifier.padding(horizontal = 8.dp)) {
+                    Text(stringResource(R.string.cqt_show_floor))
+                }
+            }
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(enabled = !imported, modifier = Modifier.weight(1f), onClick = {
                     scope.launch {
@@ -293,21 +327,50 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
                         }
                     }
                 }) {
-                    Text(taskHistory.firstOrNull { it.id == replayTaskId }?.name ?: "历史打点 / 选择任务",
+                    Text(taskHistory.firstOrNull { it.id == replayTaskId }?.name ?: stringResource(R.string.road_task_history),
                         maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 }
                 TextButton(enabled = !imported && replayTaskId != null, onClick = { playing = false; eventRefresh++; timeline = true }) {
-                    Text("事件 ${links.size}")
+                    Text(stringResource(R.string.road_task_events))
                 }
-            }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(enabled = !busy, onClick = {
-                    importCsv.launch(arrayOf("text/*", "application/csv", "application/vnd.ms-excel", "application/octet-stream"))
-                }) { Text(stringResource(R.string.road_import)) }
-                TextButton(enabled = !busy, onClick = ::loadSaved) { Text(stringResource(R.string.road_reload)) }
-                TextButton(enabled = !busy && track != null, onClick = {
-                    export.launch("wireless-route-${track?.startTime}.csv")
-                }) { Text(stringResource(R.string.road_export)) }
+                Box {
+                    IconButton(onClick = { replayMenu = true }) {
+                        Icon(Icons.Rounded.MoreVert, stringResource(R.string.road_options))
+                    }
+                    AppMenu(expanded = replayMenu, onDismissRequest = { replayMenu = false }) {
+                        AppMenuItem(title = stringResource(R.string.road_reload), enabled = !busy,
+                            onClick = { replayMenu = false; loadSaved() })
+                        AppMenuItem(title = stringResource(R.string.road_import), enabled = !busy,
+                            onClick = {
+                                replayMenu = false
+                                importCsv.launch(arrayOf("text/*", "application/csv", "application/vnd.ms-excel", "application/octet-stream"))
+                            })
+                        AppMenuItem(title = stringResource(R.string.road_export), enabled = !busy && track != null,
+                            onClick = { replayMenu = false; export.launch("wireless-route-${track?.startTime}.csv") })
+                        if (!imported) AppMenuItem(
+                            title = stringResource(if (tracking) R.string.road_stop_recording else R.string.road_start_recording),
+                            enabled = !busy,
+                            onClick = {
+                                replayMenu = false
+                                if (tracking) {
+                                    MapTrack.setEnabled(context, false)
+                                    tracking = false
+                                    loadSaved()
+                                } else launchIo(R.string.road_read_failed) {
+                                    val taskId = withContext(Dispatchers.IO) {
+                                        SurveyTaskStore.get(context).observationTask()?.id
+                                    }
+                                    if (existingTaskForMapTracking(taskId) == null) {
+                                        Toast.makeText(context, R.string.road_task_required, Toast.LENGTH_LONG).show()
+                                        return@launchIo
+                                    }
+                                    MapTrack.setEnabled(context, true)
+                                    tracking = true
+                                }
+                            },
+                        )
+                    }
+                }
             }
             if (track == null) {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -334,11 +397,14 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
                     modifier = Modifier.weight(1f).fillMaxWidth())
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(enabled = track.samples.size > 1, onClick = {
+                        IconButton(enabled = track.samples.size > 1, onClick = {
                             if (!playing && selectedSample == track.samples.lastIndex) selectedSample = 0
                             focusSample = -1
                             playing = !playing
-                        }) { Text(stringResource(if (playing) R.string.road_pause else R.string.road_play)) }
+                        }) {
+                            Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                stringResource(if (playing) R.string.road_pause else R.string.road_play))
+                        }
                         Slider(
                             value = selectedSample.toFloat(),
                             onValueChange = {
@@ -378,41 +444,28 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
                             Modifier.clickable { timeline = true }, style = MaterialTheme.typography.labelMedium)
                     }
                     report?.let { result ->
-                        val percent = if (result.samplesWithRsrp == 0) "—" else
-                            "${formatRoadValue(result.weakSamples * 100.0 / result.samplesWithRsrp)}%"
-                        val average = result.averageRsrp?.let { "${formatRoadValue(it)} dBm" } ?: "—"
-                        Text(stringResource(R.string.road_summary, track.samples.size, formatRoadValue(result.distanceMeters / 1000)),
-                            style = MaterialTheme.typography.bodySmall)
-                        Text(stringResource(R.string.road_weak_summary, average, percent),
-                            style = MaterialTheme.typography.bodySmall)
-                        TextButton(enabled = result.weakSections.isNotEmpty(), onClick = { showWeakSections = true }) {
-                            Text(stringResource(R.string.road_weak_sections, result.weakSections.size))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(stringResource(R.string.road_summary, track.samples.size, formatRoadValue(result.distanceMeters / 1000)),
+                                Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { showWeakSections = true }) {
+                                Text(stringResource(R.string.road_statistics))
+                            }
                         }
                     }
                 }
             }
-            if (!imported) TextButton(
-                enabled = !busy,
-                onClick = {
-                    if (tracking) {
-                        tracking = false
-                        MapTrack.setEnabled(context, false)
-                        loadSaved()
-                    } else launchIo(R.string.road_read_failed) {
-                        withContext(Dispatchers.IO) { SurveyTaskStore.get(context).ensure() }
-                        MapTrack.setEnabled(context, true)
-                        tracking = true
-                    }
-                },
-                modifier = Modifier.align(Alignment.CenterHorizontally),
-            ) {
-                Text(stringResource(if (tracking) R.string.road_stop_recording else R.string.road_start_recording))
             }
         }
     }
-    if (chooseTask) AlertDialog(
-        onDismissRequest = { chooseTask = false }, title = { Text("回放任务（最近 200 项）") },
-        text = { LazyColumn(Modifier.heightIn(max = 400.dp)) {
+    AppDialog(
+        show = chooseTask,
+        onDismissRequest = { chooseTask = false },
+        title = "回放任务（最近 200 项）",
+        confirmText = "关闭",
+        onConfirm = { chooseTask = false },
+        scrollContent = false,
+    ) {
+        LazyColumn(Modifier.heightIn(max = 400.dp)) {
             itemsIndexed(taskHistory) { _, item ->
                 TextButton(onClick = {
                     replayTaskId = item.id
@@ -428,17 +481,20 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
                 replayTaskId = null; selectedTrack = tracks.indexOfFirst { it.taskId == null }
                 selectedSample = 0; focusSample = -1; playing = false; chooseTask = false
             }) { Text("旧版无任务打点") } }
-        } },
-        confirmButton = { TextButton(onClick = { chooseTask = false }) { Text("关闭") } },
-    )
+        }
+    }
     if (timeline) RoadEventTimeline(links, selectedEvent, eventLimited, eventError,
         onDismiss = { timeline = false },
         onSelect = { selectEvent(it); timeline = false },
         onExport = { exportEvents.launch("wireless-task-$replayTaskId.jsonl") })
-    if (chooseTrack) AlertDialog(
+    AppDialog(
+        show = chooseTrack,
         onDismissRequest = { chooseTrack = false },
-        title = { Text(stringResource(R.string.road_choose_track)) },
-        text = {
+        title = stringResource(R.string.road_choose_track),
+        confirmText = stringResource(android.R.string.cancel),
+        onConfirm = { chooseTrack = false },
+        scrollContent = false,
+    ) {
             LazyColumn(Modifier.heightIn(max = 360.dp)) {
                 itemsIndexed(tracks) { index, item ->
                     val sim = item.simSlot?.let { stringResource(R.string.road_sim, it + 1) }
@@ -458,14 +514,26 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
                     }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = { chooseTrack = false }) { Text(stringResource(android.R.string.cancel)) } },
-    )
-    if (showWeakSections && track != null) AlertDialog(
+    }
+    if (track != null) AppDialog(
+        show = showWeakSections,
         onDismissRequest = { showWeakSections = false },
-        title = { Text(stringResource(R.string.road_weak_sections, report?.weakSections?.size ?: 0)) },
-        text = {
+        title = stringResource(R.string.road_statistics),
+        confirmText = stringResource(android.R.string.cancel),
+        onConfirm = { showWeakSections = false },
+        scrollContent = false,
+    ) {
             LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                report?.let { result ->
+                    item {
+                        val percent = if (result.samplesWithRsrp == 0) "\u2014" else
+                            "${formatRoadValue(result.weakSamples * 100.0 / result.samplesWithRsrp)}%"
+                        val average = result.averageRsrp?.let { "${formatRoadValue(it)} dBm" } ?: "\u2014"
+                        Text(stringResource(R.string.road_weak_summary, average, percent))
+                        Text(stringResource(R.string.road_weak_sections, result.weakSections.size),
+                            Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
+                    }
+                }
                 itemsIndexed(report?.weakSections.orEmpty()) { _, section ->
                     val start = roadClock.format(Instant.ofEpochMilli(track.samples[section.firstIndex].time))
                     val end = roadClock.format(Instant.ofEpochMilli(track.samples[section.lastIndex].time))
@@ -477,9 +545,7 @@ internal fun RoadCoverageScreen(onBack: () -> Unit) {
                     }) { Text("$start – $end · ${formatRoadValue(section.averageRsrp)} dBm") }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = { showWeakSections = false }) { Text(stringResource(android.R.string.cancel)) } },
-    )
+    }
 }
 
 private data class RoadLine(val points: List<LatLng>, val colors: List<Int>)
@@ -587,9 +653,17 @@ private fun RoadEventTimeline(links: List<RoadEventLink>, selected: String?, lim
     LaunchedEffect(selected, visible) {
         visible.indexOfFirst { it.event.id == selected }.takeIf { it >= 0 }?.let { state.scrollToItem(it) }
     }
-    AlertDialog(onDismissRequest = onDismiss,
-        title = { Text("事件时间线 · ${links.size}") },
-        text = { Column {
+    AppDialog(
+        show = true,
+        onDismissRequest = onDismiss,
+        title = "事件时间线 · ${links.size}",
+        confirmText = "关闭",
+        onConfirm = onDismiss,
+        dismissText = "导出任务",
+        onDismissAction = onExport,
+        scrollContent = false,
+    ) {
+        Column {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for ((key, label) in listOf(null to "全部", "android" to "Android", "root_diag" to "DIAG",
                     "speedtest" to "测速", "task" to "任务")) {
@@ -599,7 +673,7 @@ private fun RoadEventTimeline(links: List<RoadEventLink>, selected: String?, lim
             if (limited) Text("仅显示最近 ${SurveyTaskStore.EVENT_LIMIT} 条事件", style = MaterialTheme.typography.labelSmall)
             if (error) Text("事件读取失败", color = MaterialTheme.colorScheme.error)
             if (visible.isEmpty()) Text("暂无事件", Modifier.padding(vertical = 16.dp))
-            LazyColumn(state = state, modifier = Modifier.heightIn(max = 380.dp)) {
+            LazyColumn(state = state, modifier = Modifier.heightIn(max = 380.dp).weight(1f, fill = false)) {
                 itemsIndexed(visible, key = { _, link -> link.event.id }) { _, link ->
                     Column(Modifier.fillMaxWidth()
                         .background(if (link.event.id == selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
@@ -622,10 +696,8 @@ private fun RoadEventTimeline(links: List<RoadEventLink>, selected: String?, lim
             }
             if (links.mapNotNull { it.sampleIndex }.distinct().size > 1_000)
                 Text("地图最多显示最近 1000 个事件位置", style = MaterialTheme.typography.labelSmall)
-        } },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
-        dismissButton = { TextButton(onClick = onExport) { Text("导出任务") } },
-    )
+        }
+    }
 }
 
 private fun roadLines(samples: List<RoadSample>, sinr: Boolean): List<RoadLine> = buildList {

@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.os.SystemClock
 import com.craxiom.networksurvey.model.SurveyEvent
+import com.craxiom.networksurvey.model.SurveyLocationMode
 import com.craxiom.networksurvey.model.SurveyTask
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,6 +19,7 @@ import java.util.UUID
 /** Tasks survive navigation and process restarts; only explicit finish/new closes them. */
 internal class SurveyTaskStore private constructor(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "survey_tasks.db", null, 2) {
+    private val appContext = context.applicationContext
     private val activeState = MutableStateFlow<SurveyTask?>(null)
     val active = activeState.asStateFlow()
     private val revisionState = MutableStateFlow(0L)
@@ -45,15 +47,30 @@ internal class SurveyTaskStore private constructor(context: Context) :
         if (oldVersion < 2) db.execSQL("ALTER TABLE survey_task ADD COLUMN need_log INTEGER NOT NULL DEFAULT 0")
     }
 
+    /**
+     * Returns the running task, or creates one with no DT/CQT choice.
+     * Mission start and map tracking must not call this; they only attach to a task the user created.
+     */
     @Synchronized fun ensure(): SurveyTask = activeState.value ?: start()
 
     /** Returns the running test task only. Viewing live packets must not open a recording session. */
     @Synchronized fun observationTask(): SurveyTask? = activeState.value
 
-    @Synchronized fun start(name: String = "", needLog: Boolean = false): SurveyTask {
+    /**
+     * [locationMode] and [recordingFormat] are stored by task id, not as survey_task columns.
+     * Blank names may show DT or CQT. The format is written before the active task is published.
+     */
+    @Synchronized fun start(
+        name: String = "",
+        needLog: Boolean = false,
+        locationMode: SurveyLocationMode? = null,
+        recordingFormat: String? = null,
+    ): SurveyTask {
         val now = System.currentTimeMillis()
-        val task = SurveyTask(UUID.randomUUID().toString(), name.trim().take(80).ifBlank {
-            "采集 " + SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(now))
+        val requested = name.trim().take(80)
+        val task = SurveyTask(UUID.randomUUID().toString(), requested.ifBlank {
+            val kind = locationMode?.let { "${it.name} " }.orEmpty()
+            kind + "采集 " + SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(now))
         }, now, startedElapsedMs = SystemClock.elapsedRealtime(), clockId = CLOCK_ID, needLog = needLog)
         val db = writableDatabase
         db.beginTransaction()
@@ -75,6 +92,19 @@ internal class SurveyTaskStore private constructor(context: Context) :
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        locationMode?.let { mode ->
+            val remembered = runCatching { rememberSurveyLocationMode(appContext, task.id, mode) }.getOrDefault(false)
+            if (!remembered) timber.log.Timber.w("Could not remember DT/CQT choice for this task")
+        }
+        if (task.needLog) {
+            val formatName = recordingFormat?.trim().orEmpty()
+            if (formatName.isNotEmpty()) {
+                val remembered = runCatching {
+                    rememberSurveyRecordingFormat(appContext, task.id, formatName)
+                }.getOrDefault(false)
+                if (!remembered) timber.log.Timber.w("Could not remember air-interface format for this task")
+            }
+        }
         activeState.value = task
         activeMission?.let { boundMissions.add(task.id to it) }
         revisionState.value++
@@ -107,7 +137,8 @@ internal class SurveyTaskStore private constructor(context: Context) :
 
     @Synchronized private fun missionState(missionId: String?, active: Boolean) {
         activeMission = missionId?.takeIf { active && it.isNotBlank() }
-        activeMission?.let { bindMission(ensure().id, it) }
+        val taskId = missionTaskToBind(activeState.value?.id, missionId, active) ?: return
+        activeMission?.let { bindMission(taskId, it) }
     }
 
     @Synchronized fun append(event: SurveyEvent) {
@@ -185,6 +216,16 @@ internal class SurveyTaskStore private constructor(context: Context) :
         }
     }
 }
+
+/** A mission start binds the id only when a test task already exists. It does not create one. */
+internal fun missionTaskToBind(activeTaskId: String?, missionId: String?, sessionActive: Boolean): String? {
+    if (!sessionActive || missionId.isNullOrBlank() || activeTaskId.isNullOrBlank()) return null
+    return activeTaskId
+}
+
+/** Map tracking records into the current task. A blank id is not a task. */
+internal fun existingTaskForMapTracking(activeTaskId: String?): String? =
+    activeTaskId?.trim()?.takeIf { it.isNotEmpty() }
 
 internal fun SurveyEvent.toJson(): JSONObject = JSONObject()
     .put("type", "task_event").put("id", id).put("task_id", taskId).put("time_ms", time)

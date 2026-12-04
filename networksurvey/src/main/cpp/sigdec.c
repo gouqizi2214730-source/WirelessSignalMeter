@@ -22,13 +22,39 @@ enum sd_access_field {
 };
 enum sd_nr_frequency_field { SD_NR_PCI, SD_NR_SSB, SD_NR_DL_A, SD_NR_UL_A, SD_NR_FREQ_FIELDS };
 enum { SD_MEAS_LIMIT = 64, SD_PLMN_LIMIT = 12 };
-enum sd_meas_list { SD_MEAS_NONE, SD_REMOVE_OBJECT, SD_ADD_OBJECT, SD_REMOVE_REPORT, SD_REMOVE_ID, SD_ADD_ID };
+enum sd_meas_list { SD_MEAS_NONE, SD_REMOVE_OBJECT, SD_ADD_OBJECT, SD_REMOVE_REPORT, SD_ADD_REPORT, SD_REMOVE_ID, SD_ADD_ID };
+enum sd_meas_quantity { SD_Q_NONE, SD_Q_RSRP, SD_Q_RSRQ, SD_Q_SINR };
 struct sd_meas_object { int rat, ssb, csi, earfcn; };
 struct sd_meas_link { int object_id, report_id; };
+/* One reportConfigToAddModList entry: the event and its trigger parameters. */
+struct sd_meas_report {
+    char event[20];          /* eventA1..eventB2, eventC1/C2, periodical, "" */
+    int quantity;            /* SD_Q_* */
+    int threshold, has_threshold;
+    int hysteresis, has_hysteresis;
+    int ttt_ms, has_ttt;
+    int offset_db, has_offset;   /* a3-Offset / a6-Offset */
+};
 struct sd_meas_config {
-    uint64_t removed_objects, removed_ids, removed_reports, objects_present, ids_present;
+    uint64_t removed_objects, removed_ids, removed_reports, objects_present, ids_present, reports_present;
     struct sd_meas_object objects[SD_MEAS_LIMIT + 1];
     struct sd_meas_link links[SD_MEAS_LIMIT + 1];
+    struct sd_meas_report reports[SD_MEAS_LIMIT + 1];
+};
+/* Broadcast reselection parameters (SIB3/SIB5 for LTE, SIB2/SIB4/SIB5 for NR). */
+struct sd_reselection {
+    int q_hyst, has_q_hyst;                  /* dB (ENUMERATED name) */
+    int s_intra_search, has_s_intra;         /* dB (range x2) */
+    int thresh_serving_low, has_thresh_serving_low;   /* dB (x2) */
+    int thresh_x_high, has_thresh_x_high;    /* dB (x2) */
+    int thresh_x_low, has_thresh_x_low;      /* dB (x2) */
+    int t_reselect, has_t_reselect;          /* seconds */
+    int priority, has_priority;              /* 0..7 */
+};
+struct sd_sib_info {
+    char name[8];       /* last SIB subtree entered ("sib3"/"sib5") */
+    unsigned mask;      /* bit n set for sibN seen */
+    struct sd_reselection resel;
 };
 struct sd_summary {
     const char *message;
@@ -44,10 +70,15 @@ struct sd_summary {
     int nr_frequency[SD_NR_FREQ_FIELDS];
     struct sd_meas_config meas;
     int meas_complete;
+    struct sd_sib_info sib;
     int lte_pcell_sinr_plus_one;
     int suspended;
     struct { int mcc, mnc, mnc_digits; } plmns[SD_PLMN_LIMIT];
     int plmn_count, plmn_invalid, selected_plmn;
+    /* 1: reconfigurationWithSync, 2: mobilityControlInfo. A complete message alone never sets these. */
+    unsigned mobility_flags;
+    int target_pci_plus_one;
+    int reest_handover_failure;
 };
 
 static void sd_sib1_value(struct sd_summary *summary, const char *label, long long value) {
@@ -77,7 +108,8 @@ struct sd_br { const uint8_t *p; long nbits, pos; int err; };
 struct sd_out { char *b; int n, cap, trunc; };
 struct sd {
     struct sd_out *o;
-    int canon;          /* 1: no masking / conversions (host test only) */
+    int canon;          /* 1: canonical host-test output */
+    int show_private;
     int nr;             /* RAT of the schema in use */
     int rat_type;       /* last decoded rat-Type enum index, -1 none */
     char rat_name[16];
@@ -87,6 +119,7 @@ struct sd {
     struct sd_summary *summary;
     int nested_error;
     int in_meas_config, meas_parent_depth, meas_object_depth, meas_item;
+    int in_sib;      /* inside a sibN subtree of SystemInformation */
     int lte_pcell_depth;
     int in_sib1_plmns;
     int in_initial_bwp;
@@ -99,16 +132,33 @@ struct sd {
     enum sd_meas_list meas_list;
     struct sd_meas_object meas_object;
     struct sd_meas_link meas_link;
+    struct sd_meas_report meas_report;
+    int meas_report_id;
 };
 
 static enum sd_meas_list sd_meas_list(const char *label) {
     if (!strcmp(label, "measObjectToRemoveList") || !strcmp(label, "measObjectToRemoveListExt-r13")) return SD_REMOVE_OBJECT;
     if (!strcmp(label, "measObjectToAddModList") || !strcmp(label, "measObjectToAddModListExt-r13")) return SD_ADD_OBJECT;
     if (!strcmp(label, "reportConfigToRemoveList")) return SD_REMOVE_REPORT;
+    if (!strcmp(label, "reportConfigToAddModList")) return SD_ADD_REPORT;
     if (!strcmp(label, "measIdToRemoveList") || !strcmp(label, "measIdToRemoveListExt-r12")) return SD_REMOVE_ID;
     if (!strcmp(label, "measIdToAddModList") || !strcmp(label, "measIdToAddModListExt-r12")) return SD_ADD_ID;
     return SD_MEAS_NONE;
 }
+
+/* ENUMERATED member names ("dB2", "ms320", "dB-30") -> integer; -1 when the
+   name does not carry the expected prefix. timeToTrigger/hysteresis/offset
+   values are definitionally the numbers in these names. */
+static int sd_enum_num(const char *nm, const char *prefix) {
+    size_t pl = strlen(prefix);
+    if (strncmp(nm, prefix, pl)) return -1;
+    const char *p = nm + pl;
+    int sign = 1, v = 0, digits = 0;
+    if (*p == '-') { sign = -1; p++; }
+    for (; *p >= '0' && *p <= '9'; p++) { v = v * 10 + (*p - '0'); digits++; }
+    return digits ? sign * v : -1;
+}
+
 
 static void sd_meas_integer(struct sd *d, const char *label, int depth, long long value) {
     struct sd_meas_config *m = &d->summary->meas;
@@ -119,6 +169,19 @@ static void sd_meas_integer(struct sd *d, const char *label, int depth, long lon
         else if (o->rat == 1 && !strcmp(label, "carrierFreq-r15")) o->ssb = (int)value;
         else if (o->rat == 2 && (!strcmp(label, "carrierFreq") ||
             !strcmp(label, "carrierFreq-v9e0") || !strcmp(label, "carrierFreq-r13"))) o->earfcn = (int)value;
+        return;
+    }
+    /* reportConfigToAddModList: the config id, then the threshold area value
+       (RSRP/RSRQ/SINR range; 0 is a valid threshold, unlike list ids). */
+    if (d->meas_list == SD_ADD_REPORT) {
+        struct sd_meas_report *rp = &d->meas_report;
+        if (!strcmp(label, "reportConfigId") || !strcmp(label, "reportConfigId-r13")) {
+            if (depth <= d->meas_parent_depth + 3 && value >= 1 && value <= SD_MEAS_LIMIT)
+                d->meas_report_id = (int)value;
+        } else if (!strncmp(label, "threshold-", 10) && value >= 0 && value <= 255) {
+            rp->threshold = (int)value;
+            rp->has_threshold = 1;
+        }
         return;
     }
     if (depth > d->meas_parent_depth + 2 || value < 1 || value > SD_MEAS_LIMIT) return;
@@ -201,7 +264,7 @@ static void sd_put(struct sd_out *o, const char *fmt, ...) {
 static void sd_ind(struct sd_out *o, int depth) { for (int i = 0; i < depth && !o->trunc; i++) sd_put(o, "  "); }
 static const char *sd_s(uint32_t off) { return k_rs_str + off; }
 
-/* field names whose whole subtree is hidden in display mode */
+/* field names masked in the default signaling detail tree */
 static int sd_masked(const char *name) {
     static const char *k[] = { "tmsi", "imsi", "imei", "i-rnti", "resumeid", "resumeidentity", "ue-identity", "randomvalue",
         "nas-container", "location", "gnss", "ellipsoid", "altitude", "velocity",
@@ -272,7 +335,7 @@ static int32_t sd_root(const char *rat, const char *name) {
 }
 static void sd_val(struct sd *d, struct sd_br *r, uint32_t ni, int depth, const char *label, int hide);
 static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, const char *label, int hide);
-static int nas_render(struct sd_out *o, const uint8_t *m, int len, int dl, int depth, int level);
+static int nas_render(struct sd_out *o, const uint8_t *m, int len, int dl, int depth, int level, int reveal);
 static const char *nas_msg_name(const uint8_t *m, int len, int dl, char *buf, size_t cap);
 
 static void sd_size(struct sd_br *r, const struct rs_node *n, long *cnt) {
@@ -312,12 +375,33 @@ static void sd_open(struct sd *d, struct sd_br *r, uint32_t ni, int depth, const
 }
 
 static void sd_val(struct sd *d, struct sd_br *r, uint32_t ni, int depth, const char *label, int hide) {
+    if (!hide && d->summary) {
+        if (!strcmp(label, "reconfigurationWithSync")) d->summary->mobility_flags |= 1;
+        else if (!strcmp(label, "mobilityControlInfo") || !strcmp(label, "mobilityControlInfoSCG-r12"))
+            d->summary->mobility_flags |= 2;
+        if (d->summary->message && strstr(d->summary->message, "eestablishment") &&
+            !strcmp(label, "handoverFailure"))
+            d->summary->reest_handover_failure = 1;
+    }
     const char *type = sd_s(k_rs_node[ni].tname);
     if (!hide && !d->nr && d->summary && d->dl && !strcmp(label, "sib2") &&
         d->summary->message && !strcmp(d->summary->message, "systemInformation")) {
         d->in_lte_sib2++;
         sd_val_impl(d, r, ni, depth, label, hide);
         d->in_lte_sib2--;
+        return;
+    }
+    /* SIB3/SIB4/SIB5 subtrees of SystemInformation: track the SIB for the
+       broadcast reselection-parameter capture. LTE sib2 stays on its own
+       hook above; NR sib2 (cellReselectionInfoCommon) lands here. */
+    if (!hide && d->summary && d->dl && d->summary->message &&
+        !strcmp(d->summary->message, "systemInformation") &&
+        !strncmp(label, "sib", 3) && label[3] >= '2' && label[3] <= '8' && !label[4]) {
+        d->in_sib = 1;
+        snprintf(d->summary->sib.name, sizeof(d->summary->sib.name), "%s", label);
+        d->summary->sib.mask |= 1u << (label[3] - '0');
+        sd_val_impl(d, r, ni, depth, label, hide);
+        d->in_sib = 0;
         return;
     }
     if (!hide && d->summary && d->dl && d->summary->message &&
@@ -422,7 +506,7 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
     if (++d->nodes > 400000 || depth > 48) { r->err = 1; return; }
     const struct rs_node *n = &k_rs_node[ni];
     struct sd_out *o = d->o;
-    if (!hide && !d->canon && sd_masked(label)) {
+    if (!hide && !d->canon && !d->show_private && sd_masked(label)) {
         sd_ind(o, depth); sd_put(o, "%s: ***（已隐藏）\n", label);
         hide = 1;
     }
@@ -459,6 +543,21 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
             long idx = (long)sd_get(r, sd_bits_for(n->nroot));
             if (idx >= n->nroot) { r->err = 1; return; }
             const struct rs_mem *m = &k_rs_mem[n->m0 + idx];
+            /* The chosen branch names the event, the measured quantity or the
+               trigger class; record it while inside a reportConfig item. */
+            if (!r->err && d->meas_list == SD_ADD_REPORT) {
+                const char *branch = sd_s(m->name);
+                struct sd_meas_report *rp = &d->meas_report;
+                if (!strcmp(label, "eventId"))
+                    snprintf(rp->event, sizeof(rp->event), "%s", branch);
+                else if (!strncmp(branch, "threshold-", 10))
+                    rp->quantity = !strcmp(branch + 10, "RSRP") ? SD_Q_RSRP :
+                        !strcmp(branch + 10, "RSRQ") ? SD_Q_RSRQ :
+                        !strcmp(branch + 10, "SINR") ? SD_Q_SINR : SD_Q_NONE;
+                else if ((!strcmp(label, "triggerType") || !strcmp(label, "reportType")) &&
+                         !strncmp(branch, "periodical", 10))
+                    snprintf(rp->event, sizeof(rp->event), "%s", "periodical");
+            }
             if (d->summary && !d->summary->message && depth <= 3 &&
                 (!strcmp(label, "c1") || !strcmp(label, "c2") || !strcmp(label, "c3")))
                 d->summary->message = sd_s(m->name);
@@ -487,15 +586,17 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
                 d->meas_object_depth = -1;
                 d->meas_object = (struct sd_meas_object){0, -1, -1, -1};
                 d->meas_link = (struct sd_meas_link){0};
+                if (list == SD_ADD_REPORT) { memset(&d->meas_report, 0, sizeof(d->meas_report)); d->meas_report_id = 0; }
             }
             sd_val(d, r, n->sub, depth + 1, il, hide);
-            if (list == SD_ADD_OBJECT || list == SD_ADD_ID) {
-                int id = d->meas_item;
+            if (list == SD_ADD_OBJECT || list == SD_ADD_ID || list == SD_ADD_REPORT) {
+                int id = list == SD_ADD_REPORT ? d->meas_report_id : d->meas_item;
                 if (id && !r->err) {
                     struct sd_meas_config *m = &d->summary->meas;
                     uint64_t bit = UINT64_C(1) << (id - 1);
                     if (list == SD_ADD_OBJECT) { m->objects[id] = d->meas_object; m->objects_present |= bit; }
-                    else { m->links[id] = d->meas_link; m->ids_present |= bit; }
+                    else if (list == SD_ADD_ID) { m->links[id] = d->meas_link; m->ids_present |= bit; }
+                    else { m->reports[id] = d->meas_report; m->reports_present |= bit; }
                 }
             }
             if (list != SD_MEAS_NONE) d->meas_list = SD_MEAS_NONE;
@@ -513,11 +614,36 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
                v = (long long)u; }
         /* This is the RRC resource indication for the initial BWP.
          * The generic location redaction still applies to the signaling text. */
+        if (!r->err && d->summary && !strcmp(label, "targetPhysCellId") && v >= 0 && v <= 1007)
+            d->summary->target_pci_plus_one = (int)v + 1;
         if (!r->err && d->in_initial_bwp && !strcmp(label, "locationAndBandwidth")) {
             d->summary->sib1[d->in_initial_bwp] = (int)v;
             d->summary->sib1_present |= 1u << d->in_initial_bwp;
         }
         if (!hide) {
+            /* Broadcast reselection parameters (SIB3/SIB5 LTE, SIB2/4/5 NR). */
+            if (!r->err && d->in_sib && d->summary) {
+                struct sd_reselection *rs = &d->summary->sib.resel;
+                if (!strcmp(label, "threshServingLow") || !strcmp(label, "threshServingLowQ")) {
+                    rs->thresh_serving_low = 2 * (int)v;
+                    rs->has_thresh_serving_low = 1;
+                } else if (!strcmp(label, "threshX-High")) {
+                    rs->thresh_x_high = 2 * (int)v;
+                    rs->has_thresh_x_high = 1;
+                } else if (!strcmp(label, "threshX-Low")) {
+                    rs->thresh_x_low = 2 * (int)v;
+                    rs->has_thresh_x_low = 1;
+                } else if (!strcmp(label, "s-IntraSearch") || !strcmp(label, "s-IntraSearchQ")) {
+                    rs->s_intra_search = 2 * (int)v;
+                    rs->has_s_intra = 1;
+                } else if (!strcmp(label, "t-ReselectionEUTRA") || !strcmp(label, "t-ReselectionNR")) {
+                    rs->t_reselect = (int)v;
+                    rs->has_t_reselect = 1;
+                } else if (!strcmp(label, "cellReselectionPriority")) {
+                    rs->priority = (int)v;
+                    rs->has_priority = 1;
+                }
+            }
             if (!r->err && d->summary && d->summary->message &&
                 !strcmp(d->summary->message, "systemInformationBlockType1")) {
                 if (!strcmp(label, "p-Max") && (!d->nr || d->in_sib1_ul))
@@ -584,6 +710,31 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
         int e = (n->flags & 1) ? (int)sd_get(r, 1) : 0;
         long idx = e ? n->nroot + sd_nsnn(r) : (long)sd_get(r, sd_bits_for(n->nroot));
         const char *nm = idx < n->nroot + n->next ? sd_s(k_rs_mem[n->m0 + idx].name) : "?";
+        /* Trigger parameters are ENUMERATED names: "dB2", "ms320", "dB-30". */
+        if (!r->err && d->meas_list == SD_ADD_REPORT) {
+            struct sd_meas_report *rp = &d->meas_report;
+            if (!strcmp(label, "hysteresis")) {
+                int v = sd_enum_num(nm, "dB");
+                if (v >= 0) { rp->hysteresis = v; rp->has_hysteresis = 1; }
+            } else if (!strcmp(label, "timeToTrigger")) {
+                int v = sd_enum_num(nm, "ms");
+                if (v >= 0) { rp->ttt_ms = v; rp->has_ttt = 1; }
+            } else if (!strcmp(label, "a3-Offset") || !strcmp(label, "a6-Offset")) {
+                int v = sd_enum_num(nm, "dB");
+                if (v != -1) { rp->offset_db = v; rp->has_offset = 1; }
+            } else if (!strcmp(label, "triggerQuantity")) {
+                rp->quantity = !strcmp(nm, "rsrp") ? SD_Q_RSRP :
+                    !strcmp(nm, "rsrq") ? SD_Q_RSRQ : SD_Q_NONE;
+            }
+        }
+        /* Broadcast q-Hyst (ENUMERATED dB0..dB30) inside a SIB subtree. */
+        if (!r->err && d->in_sib && d->summary && !strcmp(label, "q-Hyst")) {
+            int v = sd_enum_num(nm, "dB");
+            if (v >= 0) {
+                d->summary->sib.resel.q_hyst = v;
+                d->summary->sib.resel.has_q_hyst = 1;
+            }
+        }
         int nr_access = d->nr && d->in_sib1_ul && d->summary && d->summary->message &&
             !strcmp(d->summary->message, "systemInformationBlockType1");
         if (!hide && !r->err && d->in_lte_tdd) {
@@ -664,13 +815,13 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
             break;
         }
         /* NAS PDU inside RRC: rendered by nasdec (identities masked there) */
-        if (!d->canon && n->kind == 9 && (!strcmp(label, "dedicatedNAS-Message") || !strcmp(label, "dedicatedInfoNAS") || (d->naslist && label[0] == '['))) {
+        if (n->kind == 9 && (!strcmp(label, "dedicatedNAS-Message") || !strcmp(label, "dedicatedInfoNAS") || (d->naslist && label[0] == '['))) {
             if (!hide) {
                 if (d->summary && !d->summary->nas[0])
                     nas_msg_name(buf, (int)nbytes, d->dl, d->summary->nas, sizeof(d->summary->nas));
                 sd_ind(o, depth);
                 sd_put(o, "%s (NAS, %ld 字节)\n", label, nbytes);
-                if (nas_render(o, buf, (int)nbytes, d->dl, depth + 1, 0)) d->nested_error = 1;
+                if (nas_render(o, buf, (int)nbytes, d->dl, depth + 1, 0, d->show_private)) d->nested_error = 1;
             }
             break;
         }
@@ -692,7 +843,7 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
         if (!hide) {
             sd_ind(o, depth); sd_put(o, "%s: ", label);
             if (n->kind == 8 && nb <= 32) { sd_put(o, "'"); for (long i = 0; i < nb; i++) sd_put(o, "%d", (buf[i >> 3] >> (7 - (i & 7))) & 1); sd_put(o, "'B"); if (!d->canon) sd_put(o, " (%ld bits)", nb); }
-            else if (d->canon) {
+            else if (d->canon || (d->show_private && sd_masked(label))) {
                 sd_put(o, "0x"); sd_hex(o, buf, nbytes, 100000);
                 if (n->kind == 8) sd_put(o, " (%ld bits)", nb);
             } else if (n->kind == 8) sd_put(o, "<%ld bits>", nb);
@@ -705,12 +856,12 @@ static void sd_val_impl(struct sd *d, struct sd_br *r, uint32_t ni, int depth, c
     }
 }
 /* decode one PDU with root type (rat "NR"/"LTE", name e.g. "UL-DCCH-Message"). Returns 0 ok, 1 error (partial output kept) */
-static int sd_decode(const char *rat, const char *root, const uint8_t *pdu, int len, int canon,
+static int sd_decode(const char *rat, const char *root, const uint8_t *pdu, int len, int canon, int show_private,
                      struct sd_out *o, int depth, struct sd_summary *summary) {
     int32_t ri = sd_root(rat, root);
     if (ri < 0) { sd_put(o, "<不支持的消息类型 %s %s>\n", rat, root); return 1; }
     struct sd d; memset(&d, 0, sizeof(d));
-    d.o = o; d.canon = canon; d.nr = !strcmp(rat, "NR"); d.rat_type = -1;
+    d.o = o; d.canon = canon; d.show_private = show_private; d.nr = !strcmp(rat, "NR"); d.rat_type = -1;
     d.summary = summary;
     d.dl = strncmp(root, "UL-", 3) != 0 && strcmp(root, "RRCReconfigurationComplete") != 0;
     struct sd_br r = { pdu, (long)len * 8, 0, 0 };
@@ -736,8 +887,8 @@ int main(int argc, char **argv) {
         int n = 0; for (char *p = line + off; p[0] && p[1] && isxdigit((unsigned char)p[0]); p += 2) { unsigned v; sscanf(p, "%2x", &v); pdu[n++] = (uint8_t)v; }
         struct sd_out o = { ob, 0, sizeof(ob), 0 }; ob[0] = 0;
         int rc;
-        if (!strncmp(rat, "NAS", 3)) { char nm[96]; nas_msg_name(pdu, n, !strcmp(root, "DL"), nm, sizeof(nm)); sd_put(&o, "NAME %s\n", nm); rc = nas_render(&o, pdu, n, !strcmp(root, "DL"), 0, 0) ? 1 : 0; }
-        else rc = sd_decode(rat, root, pdu, n, canon, &o, 0, NULL);
+        if (!strncmp(rat, "NAS", 3)) { char nm[96]; nas_msg_name(pdu, n, !strcmp(root, "DL"), nm, sizeof(nm)); sd_put(&o, "NAME %s\n", nm); rc = nas_render(&o, pdu, n, !strcmp(root, "DL"), 0, 0, canon) ? 1 : 0; }
+        else rc = sd_decode(rat, root, pdu, n, canon, canon, &o, 0, NULL);
         printf("%s== rc=%d\n", ob, rc);
     }
     return 0;

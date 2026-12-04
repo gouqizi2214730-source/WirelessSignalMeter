@@ -7,8 +7,6 @@ import static com.craxiom.networksurvey.constants.NetworkSurveyConstants.LOCATIO
 
 import android.Manifest;
 import android.annotation.SuppressLint;
-import android.app.Notification;
-import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -33,12 +31,10 @@ import android.provider.Settings;
 import android.telephony.SubscriptionInfo;
 
 import androidx.core.app.ActivityCompat;
-import androidx.core.app.NotificationCompat;
 import androidx.preference.PreferenceManager;
 
 import com.craxiom.messaging.DeviceStatus;
 import com.craxiom.messaging.DeviceStatusData;
-import com.craxiom.networksurvey.Application;
 import com.craxiom.networksurvey.BuildConfig;
 import com.craxiom.networksurvey.GpsListener;
 import com.craxiom.networksurvey.NetworkSurveyActivity;
@@ -55,8 +51,6 @@ import com.craxiom.networksurvey.listeners.ICellularSurveyRecordListener;
 import com.craxiom.networksurvey.listeners.IDeviceStatusListener;
 import com.craxiom.networksurvey.listeners.IGnssFailureListener;
 import com.craxiom.networksurvey.listeners.IGnssSurveyRecordListener;
-import com.craxiom.networksurvey.listeners.ILoggingChangeListener;
-import com.craxiom.networksurvey.listeners.IMissionIdListener;
 import com.craxiom.networksurvey.listeners.IPhoneStateListener;
 import com.craxiom.networksurvey.listeners.IWifiSurveyRecordListener;
 import com.craxiom.networksurvey.logging.DeviceStatusCsvLogger;
@@ -77,7 +71,6 @@ import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -144,8 +137,6 @@ public class NetworkSurveyService extends Service implements
     private BatteryMonitor batteryMonitor;
     private BatteryPauseState batteryPauseState;
 
-    private final Set<ILoggingChangeListener> loggingChangeListeners = new CopyOnWriteArraySet<>();
-
     private int locationProviderPreference = NetworkSurveyConstants.DEFAULT_LOCATION_PROVIDER;
 
     // Survey session tracking
@@ -160,7 +151,6 @@ public class NetworkSurveyService extends Service implements
     // OpenCelliD/BeaconDB upload scans, which discard the Mission ID.
     private volatile String missionId = null;
     private boolean missionSessionActive = false;
-    private final Set<IMissionIdListener> missionIdListeners = new CopyOnWriteArraySet<>();
 
     public NetworkSurveyService()
     {
@@ -255,16 +245,22 @@ public class NetworkSurveyService extends Service implements
                 pauseAllOperations();
             }
         }
-
-        updateServiceNotification();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId)
     {
-        // If we are started at boot, then that means the NetworkSurveyActivity was never run.  Therefore, to ensure we
-        // read and respect the auto start logging user preferences, we need to read them and start logging here.
+        if (intent == null) return START_NOT_STICKY;
+
+        // This component is private. Only the app's boot receiver/worker can request boot logging;
+        // the exported control receiver forwards an allowlist of recording flags, never this extra.
         final boolean startedAtBoot = intent.getBooleanExtra(NetworkSurveyConstants.EXTRA_STARTED_AT_BOOT, false);
+        final boolean startedForControl = ACTION_START_SURVEY.equals(intent.getAction()) || ACTION_STOP_SURVEY.equals(intent.getAction());
+        if (startedAtBoot || startedForControl)
+        {
+            // These callers use startForegroundService; acknowledge the start before handling it.
+            showServiceNotification();
+        }
         if (startedAtBoot)
         {
             Timber.i("Received the startedAtBoot flag in the NetworkSurveyService. Reading the auto start preferences");
@@ -312,6 +308,7 @@ public class NetworkSurveyService extends Service implements
             if (!allowIntentControl)
             {
                 Timber.w("Received a start survey control intent, but the user has disabled intent control");
+                updateServiceNotification();
                 return START_REDELIVER_INTENT;
             }
 
@@ -354,6 +351,7 @@ public class NetworkSurveyService extends Service implements
             if (!allowIntentControl)
             {
                 Timber.w("Received a stop survey control intent, but the user has disabled intent control");
+                updateServiceNotification();
                 return START_REDELIVER_INTENT;
             }
 
@@ -364,6 +362,7 @@ public class NetworkSurveyService extends Service implements
             stopSelf();
         }
 
+        if (startedAtBoot || startedForControl) updateServiceNotification();
         return START_REDELIVER_INTENT;
     }
 
@@ -504,34 +503,6 @@ public class NetworkSurveyService extends Service implements
     }
 
     /**
-     * Registers a new listener for changes to the location information.
-     */
-    public void registerLocationListener(LocationListener locationListener)
-    {
-        primaryLocationListener.registerListener(locationListener);
-    }
-
-    /**
-     * Unregisters a listener for changes to the location information.
-     *
-     * @since 1.6.0
-     */
-    public void unregisterLocationListener(LocationListener locationListener)
-    {
-        primaryLocationListener.unregisterListener(locationListener);
-    }
-
-    public void registerLoggingChangeListener(ILoggingChangeListener listener)
-    {
-        loggingChangeListeners.add(listener);
-    }
-
-    public void unregisterLoggingChangeListener(ILoggingChangeListener listener)
-    {
-        loggingChangeListeners.remove(listener);
-    }
-
-    /**
      * Registers a listener for notifications when new cellular survey records are available.
      *
      * @param surveyRecordListener The survey record listener to register.
@@ -660,24 +631,6 @@ public class NetworkSurveyService extends Service implements
             watchlistRegistered = false;
             Timber.i("Watchlist detection disabled");
         }
-    }
-
-    /**
-     * @return true if the Watchlist feature is enabled in preferences.
-     */
-    public boolean isWatchlistEnabled()
-    {
-        return PreferenceManager.getDefaultSharedPreferences(getApplicationContext())
-                .getBoolean(NetworkSurveyConstants.PROPERTY_WATCHLIST_ENABLED, NetworkSurveyConstants.DEFAULT_WATCHLIST_ENABLED);
-    }
-
-    /**
-     * @return true if the Watchlist is enabled AND Wi-Fi scanning is currently active, meaning
-     * alerts can actually fire. When false, the management screen shows an "alerts paused" status.
-     */
-    public boolean isWatchlistAlertsActive()
-    {
-        return isWatchlistEnabled() && wifiController != null && wifiController.isScanningActive();
     }
 
     /**
@@ -1204,27 +1157,9 @@ public class NetworkSurveyService extends Service implements
         return cellularController.isCdrLoggingEnabled();
     }
 
-    public boolean isCellularScanningActive()
-    {
-        return cellularController.isScanningActive();
-    }
-
-    public boolean isWifiScanningActive()
-    {
-        return wifiController.isScanningActive();
-    }
-
     public int getWifiScanRateMs()
     {
         return wifiController.getScanRateMs();
-    }
-
-    /**
-     * Triggers the creation of a single device status message and notifies the listeners.
-     */
-    public void sendSingleDeviceStatus()
-    {
-        surveyRecordProcessor.onDeviceStatus(generateDeviceStatus());
     }
 
     /**
@@ -1482,15 +1417,6 @@ public class NetworkSurveyService extends Service implements
     }
 
     /**
-     * @return The current rolled Mission ID for display, or null if no mission relevant survey has
-     * started during this app session. After a survey stops, this retains the most recent value.
-     */
-    public String getRolledMissionId()
-    {
-        return missionId;
-    }
-
-    /**
      * @return true while at least one mission relevant survey is running.
      */
     public synchronized boolean isMissionSessionActive()
@@ -1498,33 +1424,9 @@ public class NetworkSurveyService extends Service implements
         return missionSessionActive;
     }
 
-    /**
-     * Registers a listener that is notified when the Mission ID rolls or the mission session ends.
-     *
-     * @param listener The listener to register.
-     */
-    public void registerMissionIdListener(IMissionIdListener listener)
-    {
-        missionIdListeners.add(listener);
-    }
-
-    /**
-     * Unregisters a previously registered Mission ID listener.
-     *
-     * @param listener The listener to unregister.
-     */
-    public void unregisterMissionIdListener(IMissionIdListener listener)
-    {
-        missionIdListeners.remove(listener);
-    }
-
     private void notifyMissionIdListeners(String currentMissionId, boolean sessionActive)
     {
         com.craxiom.networksurvey.db.SurveyTaskStore.onMissionState(this, currentMissionId, sessionActive);
-        for (IMissionIdListener listener : missionIdListeners)
-        {
-            listener.onMissionIdChanged(currentMissionId, sessionActive);
-        }
     }
 
     /**
@@ -2040,64 +1942,21 @@ public class NetworkSurveyService extends Service implements
      */
     public void updateServiceNotification()
     {
+        // Live measurements shown in the activity do not require a second foreground service.
+        if (isAnySurveyActive()) showServiceNotification();
+        else shutdownNotifications();
+    }
+
+    private void showServiceNotification()
+    {
         try
         {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-            {
-                startForeground(NetworkSurveyConstants.LOGGING_NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
-            } else
-            {
-                startForeground(NetworkSurveyConstants.LOGGING_NOTIFICATION_ID, buildNotification());
-            }
+            CaptureServiceNotification.startSurvey(this, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+                    getNotificationText(isAnySurveyActive()));
         } catch (Exception e)
         {
             Timber.e(e, "Could not start the foreground service for Network Survey");
-            // TODO This is one possible option for the crash on Samsung S22 devices running Android 13
-            /*AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-            {
-                if (alarmManager.canScheduleExactAlarms())
-                {
-                    Intent i = new Intent(this, NetworkSurveyService.class);
-                    PendingIntent pi = PendingIntent.getForegroundService(this, 50, i, PendingIntent.FLAG_UPDATE_CURRENT);
-                    alarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + GO_OFF_OFFSET, pi);
-                } else
-                {
-                    Timber.e("Can't schedule an exact alarm in place of startForeground");
-                }
-            }*/
         }
-    }
-
-    /**
-     * Creates a new {@link Notification} based on the current state of this service.  The returned notification can
-     * then be passed on to the Android system.
-     *
-     * @return A {@link Notification} that represents the current state of this service (e.g. if logging is enabled).
-     */
-    private Notification buildNotification()
-    {
-        Application.createNotificationChannel(this);
-
-        final boolean logging = cellularController.isLoggingEnabled() || cellularController.isPhoneStateLoggingEnabled() || wifiController.isLoggingEnabled() || bluetoothController.isLoggingEnabled() || gnssController.isLoggingEnabled() || cellularController.isCdrLoggingEnabled();
-        final CharSequence notificationTitle = getText(R.string.network_survey_notification_title);
-        final String notificationText = getNotificationText(logging);
-
-        final Intent notificationIntent = new Intent(this, NetworkSurveyActivity.class);
-        final PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE);
-
-        final NotificationCompat.Builder builder = new NotificationCompat.Builder(this, NetworkSurveyConstants.NOTIFICATION_CHANNEL_ID)
-                .setContentTitle(notificationTitle)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setSmallIcon(logging ? R.drawable.logging_thick_icon : R.drawable.gps_map_icon)
-                .setContentIntent(pendingIntent)
-                .setTicker(notificationTitle)
-                .setContentText(notificationText)
-                .setCategory(NotificationCompat.CATEGORY_SERVICE)
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(notificationText));
-
-        return builder.build();
     }
 
     /**
@@ -2145,7 +2004,7 @@ public class NetworkSurveyService extends Service implements
      */
     private void shutdownNotifications()
     {
-        stopForeground(true);
+        CaptureServiceNotification.stopSurvey(this);
     }
 
     /**
@@ -2195,24 +2054,6 @@ public class NetworkSurveyService extends Service implements
             }
             managedConfigurationListener = null;
         }
-    }
-
-/**
-     * Notify {@link #loggingChangeListeners} that one or more of the logging states have changed.
-     *
-     * @since 1.10.0
-     */
-    public void notifyLoggingChangedListeners()
-    {
-        loggingChangeListeners.forEach(l -> {
-            try
-            {
-                l.onLoggingChanged();
-            } catch (Exception e)
-            {
-                Timber.e(e, "Unable to notify a Logging Changed Listener because of an exception");
-            }
-        });
     }
 
     /**

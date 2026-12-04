@@ -1,8 +1,5 @@
 package com.craxiom.networksurvey.services
 
-import android.app.Notification
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -10,6 +7,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -17,15 +15,13 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
-import com.craxiom.networksurvey.Application
-import com.craxiom.networksurvey.NetworkSurveyActivity
 import com.craxiom.networksurvey.R
 import com.craxiom.networksurvey.constants.NetworkSurveyConstants
 import com.craxiom.networksurvey.ui.rootdiag.DiagOverlaySnapshot
 import com.craxiom.networksurvey.ui.rootdiag.DiagOverlayState
+import com.craxiom.networksurvey.ui.rootdiag.DiagRecordingPolicy
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagPrefs
+import com.craxiom.networksurvey.ui.rootdiag.diagPresenceHeadline
 import com.craxiom.networksurvey.ui.rootdiag.imsHeadlineId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,21 +43,27 @@ class RootDiagCollectorService : Service() {
     private var window: WindowManager? = null
     private var overlay: View? = null
     private var label: TextView? = null
-    private var notificationMode: String? = null
+    private var overlayText: String? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        Application.createNotificationChannel(this)
-        startInForeground()
-        runningState.value = true
+        Timber.i(
+            "Root DIAG collector service creating (sdk=%d, foregroundType=dataSync)",
+            Build.VERSION.SDK_INT,
+        )
+        if (!startInForeground()) {
+            serviceState.value = State.Idle
+            stopSelf()
+            return
+        }
+        acquireWakeLock()
+        serviceState.value = State.Running
         scope.launch {
             DiagOverlayState.snapshot.collect { snap ->
-                if (snap.status != notificationMode && !foregroundFailed.value) {
-                    notificationMode = snap.status
-                    updateNotification(snap)
-                }
+                CaptureServiceNotification.updateDiag(this@RootDiagCollectorService, snap.presence())
             }
         }
         maybeShowOverlay()
@@ -76,58 +78,60 @@ class RootDiagCollectorService : Service() {
             }
             ACTION_REFRESH_OVERLAY -> maybeShowOverlay()
         }
-        startInForeground()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        runningState.value = false
+        serviceState.value = State.Idle
         hideOverlay()
+        releaseWakeLock()
         scope.cancel()
+        CaptureServiceNotification.stopDiag(this)
         super.onDestroy()
     }
 
-    private fun startInForeground() {
-        val snapshot = DiagOverlayState.snapshot.value
-        val notification = buildNotification(snapshot)
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                ServiceCompat.startForeground(
-                    this, NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+    private fun acquireWakeLock() {
+        val powerManager = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+        wakeLock = runCatching {
+            powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "${NetworkSurveyConstants.WAKE_LOCK_TAG}:diag",
+            ).apply {
+                setReferenceCounted(false)
+                acquire()
             }
-            notificationMode = snapshot.status
+        }.onFailure {
+            Timber.w(it, "Unable to acquire the DIAG collector wake lock")
+        }.getOrNull()
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { lock ->
+            runCatching { if (lock.isHeld) lock.release() }
+                .onFailure { Timber.w(it, "Unable to release the DIAG collector wake lock") }
+        }
+        wakeLock = null
+    }
+
+    private fun startInForeground(): Boolean {
+        try {
+            // Keep this type aligned with AndroidManifest.xml. SPECIAL_USE requires a separate
+            // manifest type and permission and causes startForeground() to fail on newer Android
+            // versions when the API30-compatible build is installed there.
+            CaptureServiceNotification.startDiag(
+                this,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                DiagOverlayState.snapshot.value.presence(),
+            )
+            Timber.i("Root DIAG collector service entered foreground")
+            return true
         } catch (error: RuntimeException) {
             Timber.w(error, "Unable to start the DIAG foreground service")
-            foregroundFailed.value = true
+            return false
         }
     }
 
-    private fun buildNotification(snap: DiagOverlaySnapshot): Notification {
-        val task = snap.collecting || snap.status == "task"
-        val title = if (task) R.string.diag_bg_notification_title_task else R.string.diag_bg_notification_title_listen
-        val text = if (task) R.string.diag_bg_notification_text_task else R.string.diag_bg_notification_text_listen
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, NetworkSurveyActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val stop = PendingIntent.getService(
-            this, 1, Intent(this, RootDiagCollectorService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return NotificationCompat.Builder(this, NetworkSurveyConstants.NOTIFICATION_CHANNEL_ID)
-            .setSmallIcon(R.drawable.logging_thick_icon)
-            .setContentTitle(getString(title))
-            .setContentText(getString(text))
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setSilent(true)
-            .addAction(0, getString(R.string.diag_bg_stop), stop)
-            .build()
-    }
+    private fun DiagOverlaySnapshot.presence() = DiagRecordingPolicy.presence(status, recording)
 
     private fun maybeShowOverlay() {
         if (!RootDiagPrefs.overlayWanted(this) || !Settings.canDrawOverlays(this)) {
@@ -151,7 +155,6 @@ class RootDiagCollectorService : Service() {
             setOnClickListener {
                 RootDiagPrefs.setOverlayWanted(this@RootDiagCollectorService, false)
                 hideOverlay()
-                if (notificationMode != "task") stopSelf()
             }
         }
         val card = LinearLayout(this).apply {
@@ -202,7 +205,16 @@ class RootDiagCollectorService : Service() {
             manager.addView(card, params)
             overlay = card
             overlayJob = scope.launch {
-                DiagOverlayState.snapshot.collect { snap -> label?.text = formatOverlay(snap) }
+                /* The snapshot is republished every few hundred ms; a TextView
+                 * setText always requests a window layout, so only push text
+                 * that actually changed. */
+                DiagOverlayState.snapshot.collect { snap ->
+                    val text = formatOverlay(snap)
+                    if (overlayText != text) {
+                        overlayText = text
+                        label?.text = text
+                    }
+                }
             }
         } catch (error: RuntimeException) {
             Timber.w(error, "Unable to add the DIAG overlay")
@@ -210,19 +222,9 @@ class RootDiagCollectorService : Service() {
         }
     }
 
-    private fun updateNotification(snap: DiagOverlaySnapshot) {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification(snap))
-    }
-
     private fun formatOverlay(snap: DiagOverlaySnapshot): String {
         val parts = mutableListOf<String>()
-        parts += when {
-            snap.collecting || snap.status == "task" -> getString(R.string.diag_overlay_task_collecting)
-            snap.status == "listening" -> getString(R.string.diag_overlay_listening)
-            snap.status == "standby" -> getString(R.string.diag_overlay_standby)
-            else -> snap.status.ifBlank { getString(R.string.diag_overlay_standby) }
-        }
+        parts += getString(diagPresenceHeadline(snap.presence()))
         if (RootDiagPrefs.showRf(this)) {
             val rf = buildString {
                 if (snap.rat.isNotBlank()) append(snap.rat)
@@ -262,6 +264,7 @@ class RootDiagCollectorService : Service() {
     private fun hideOverlay() {
         overlayJob?.cancel()
         overlayJob = null
+        overlayText = null
         overlay?.let { view ->
             runCatching { window?.removeView(view) }
         }
@@ -272,30 +275,32 @@ class RootDiagCollectorService : Service() {
     companion object {
         const val ACTION_STOP = "com.craxiom.networksurvey.action.STOP_ROOT_DIAG"
         const val ACTION_REFRESH_OVERLAY = "com.craxiom.networksurvey.action.REFRESH_OVERLAY"
-        const val NOTIFICATION_ID = 42
-        private val runningState = MutableStateFlow(false)
-        val running = runningState.asStateFlow()
+        internal enum class State { Idle, Starting, Running }
+        private val serviceState = MutableStateFlow(State.Idle)
+        internal val state = serviceState.asStateFlow()
         val stopRequested = MutableStateFlow(false)
-        val foregroundFailed = MutableStateFlow(false)
+        internal val isMaintained get() = serviceState.value != State.Idle
 
         fun start(context: Context) {
-            stopRequested.value = false
-            foregroundFailed.value = false
+            if (isMaintained) return
             val intent = Intent(context, RootDiagCollectorService::class.java)
+            serviceState.value = State.Starting
             try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
             } catch (error: RuntimeException) {
                 Timber.w(error, "Unable to launch the DIAG foreground service")
-                foregroundFailed.value = true
+                serviceState.value = State.Idle
             }
         }
 
         fun stop(context: Context) {
+            if (!isMaintained) return
             context.stopService(Intent(context, RootDiagCollectorService::class.java))
+            serviceState.value = State.Idle
         }
 
         fun refreshOverlay(context: Context) {
-            if (running.value) {
+            if (serviceState.value == State.Running) {
                 context.startService(Intent(context, RootDiagCollectorService::class.java).setAction(ACTION_REFRESH_OVERLAY))
             }
         }

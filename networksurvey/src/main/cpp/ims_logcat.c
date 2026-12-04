@@ -51,6 +51,30 @@ void lc_redact_line(const char *in, char *out, size_t cap) {
     out[o] = 0;
 }
 
+void lc_extract_sip_text(const char *line, char *out, size_t cap) {
+    if (!line || !out || !cap) return;
+    out[0] = 0;
+    const char *msg = strstr(line, "SIPMSG[");
+    if (msg) {
+        const char *tag_end = strchr(msg, ']');
+        if (!tag_end) return;
+        msg = tag_end + 1;
+        while (*msg == ':' || *msg == ' ') msg++;
+        if (!strncmp(msg, "[-->] ", 6) || !strncmp(msg, "[<--] ", 6)) msg += 6;
+        else return;
+    } else {
+        msg = strstr(line, ": ");
+        if (!msg) return;
+        msg += 2;
+    }
+    size_t n = 0;
+    while (msg[n] && msg[n] != '\r' && msg[n] != '\n' && n + 1 < cap) {
+        out[n] = msg[n];
+        n++;
+    }
+    out[n] = 0;
+}
+
 static const char *k_lc_keys[] = {
     "SIP/2.0", "SIPMSG", "INVITE", "Ims", "IMS", "VoNR", "VoLTE", "Volte", "CallState",
     "GsmConnection", "ImsPhone", "EpsFallback", "EPSFB", "EpsFb", "RegiMgr",
@@ -159,6 +183,23 @@ int lc_parse_line(const char *line, int samsung_fmt_seen, int *samsung_fmt, stru
         }
         if (!out->cseq_m[0] && out->method[0]) snprintf(out->cseq_m, sizeof(out->cseq_m), "%s", out->method);
         out->kind = LC_SIP_SAMSUNG;
+        out->raw = msg;
+        /* Call-ID hash for cross-source dedup against the packet sniffer. The
+           value is redacted identically to the raw line, so it only matches the
+           sniffer when the ID survives redaction; Samsung's SIPMSG line usually
+           has no Call-ID at all, which leaves this 0 (wildcard). */
+        {
+            const char *ci = strstr(m, "[i: ");
+            size_t off = 4;
+            if (!ci) { ci = strstr(m, "[Call-ID: "); off = 10; }
+            if (ci) {
+                const char *v = ci + off, *ve = v;
+                while (*ve && *ve != ']') ve++;
+                uint32_t h = 2166136261u;
+                for (const char *q = v; q < ve; q++) { h ^= (uint8_t)*q; h *= 16777619u; }
+                out->call_hash = h;
+            }
+        }
         return 1;
     }
 

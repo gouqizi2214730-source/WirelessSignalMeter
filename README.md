@@ -12,6 +12,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-6E5494?style=flat-square" alt="Apache License 2.0"></a>
 </p>
 
+> **上游来源**：本仓库基于 [christianrowlands/android-network-survey](https://github.com/christianrowlands/android-network-survey)（[Apache License 2.0](LICENSE)）派生，并在其基础上新增了 5G NR DIAG 信令、锁频/锁小区、QMDL 录制与基站地图等功能。
+
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#从源码构建">源码构建</a> ·
@@ -26,7 +28,7 @@
 | **服务小区与邻区** | 查看服务小区的 RSRP、RSRQ、SINR、注册与广播 PLMN、频点、双工模式和信号趋势。邻区按 RSRP 排序，5G 带宽随可用数据显示。 |
 | **信令与 QMDL** | 在支持 Root DIAG 的设备上查看 RRC / NAS 等信令、部分物理层调度与分层吞吐率，录制和导出原始基带包。 |
 | **工参与基站地图** | 导入 CSV、按基站 ID 搜索。蓝线连接服务小区，橙线连接匹配到工参的实测邻区。 |
-| **网络工具** | 查看 Wi-Fi 信号和 GNSS 卫星信息，或使用服务器测速。 |
+| **网络工具** | 使用服务器测速、频段锁定和道路覆盖测试。 |
 
 ```mermaid
 flowchart LR

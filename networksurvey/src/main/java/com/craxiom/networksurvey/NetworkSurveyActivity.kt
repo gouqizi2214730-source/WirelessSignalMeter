@@ -13,6 +13,8 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
@@ -34,11 +36,10 @@ import com.craxiom.networksurvey.ui.main.MainCompose
 import com.craxiom.networksurvey.ui.main.SharedViewModel
 import com.craxiom.networksurvey.ui.main.StartupDialog
 import com.craxiom.networksurvey.ui.main.StartupDialogActions
-import com.craxiom.networksurvey.ui.watchlist.WatchlistImportHolder
 import com.craxiom.networksurvey.util.NsUtils
 import com.craxiom.networksurvey.util.ThemePref
 import com.craxiom.networksurvey.util.PreferenceUtils
-import com.craxiom.networksurvey.util.WatchlistDeepLinkHandler
+import com.craxiom.networksurvey.util.FramePerformanceDiagnostics
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -66,6 +67,11 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
     private var turnOnCdrLoggingOnNextServiceConnection = false
     private var gnssFailureListener: IGnssFailureListener? = null
     private var hasRequestedPermissions = false
+    private var frameMetricsThread: HandlerThread? = null
+    private var frameMetricsListening = false
+    private val frameMetricsListener = android.view.Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
+        FramePerformanceDiagnostics.record(metrics, dropped)
+    }
 
     /** 壁纸更换后重建界面的防抖时间戳 */
     private var lastWallpaperRefresh = 0L
@@ -85,8 +91,6 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Handle a watchlist import deep link
-        handleWatchlistDeepLink()
         // Handle a tap on a watchlist "Seen" notification
         handleWatchlistNavigationExtra()
 
@@ -178,8 +182,6 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
 
         // Update the activity's intent so it can be processed
         setIntent(intent)
-        // Handle a watchlist import deep link when app is already running
-        handleWatchlistDeepLink()
         // Handle a tap on a watchlist "Seen" notification when app is already running
         handleWatchlistNavigationExtra()
     }
@@ -187,6 +189,7 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
     override fun onResume() {
         super.onResume()
         isForeground = true
+        startFrameMetrics()
 
         if (missingAnyRegularPermissions()) showPermissionRationaleAndRequestPermissions()
 
@@ -209,6 +212,7 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
 
     override fun onPause() {
         isForeground = false
+        stopFrameMetrics()
         runCatching { unregisterReceiver(wallpaperChangedReceiver) }
         mapTrack.detach()
 
@@ -245,10 +249,28 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
     }
 
     override fun onDestroy() {
+        stopFrameMetrics()
         // Clear the GNSS failure listener to prevent callbacks to a destroyed activity
         networkSurveyService?.clearGnssFailureListener()
         networkSurveyService = null
         super.onDestroy()
+    }
+
+    private fun startFrameMetrics() {
+        if (frameMetricsListening) return
+        val thread = HandlerThread("frame-metrics").apply { start() }
+        frameMetricsThread = thread
+        window.addOnFrameMetricsAvailableListener(frameMetricsListener, Handler(thread.looper))
+        frameMetricsListening = true
+    }
+
+    private fun stopFrameMetrics() {
+        if (frameMetricsListening) {
+            window.removeOnFrameMetricsAvailableListener(frameMetricsListener)
+            frameMetricsListening = false
+        }
+        frameMetricsThread?.quitSafely()
+        frameMetricsThread = null
     }
 
     override fun onRequestPermissionsResult(
@@ -663,34 +685,6 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
     }
 
     /**
-     * Handle an incoming watchlist import deep link. On a valid link, stashes the parsed networks for
-     * the Watchlist screen to confirm and navigates there; on an invalid link, shows a toast. Runs on
-     * every VIEW intent; the paths it accepts never overlap with other link types, so it returns
-     * NotApplicable for unrelated links and they never interfere.
-     */
-    private fun handleWatchlistDeepLink() {
-        when (val result = WatchlistDeepLinkHandler.parseIntent(intent)) {
-            is WatchlistDeepLinkHandler.Result.Success -> {
-                Timber.i(
-                    "Received watchlist import deep link with %d networks",
-                    result.importSet.entries.size
-                )
-                WatchlistImportHolder.set(result.importSet)
-                deepLinkViewModel.navigateToWatchlist()
-            }
-
-            is WatchlistDeepLinkHandler.Result.Error -> {
-                Timber.w("Invalid watchlist import link: %s", result.message)
-                Toast.makeText(this, result.message, Toast.LENGTH_LONG).show()
-            }
-
-            is WatchlistDeepLinkHandler.Result.NotApplicable -> {
-                Timber.d("Not a watchlist import deep link, ignoring")
-            }
-        }
-    }
-
-    /**
      * Handle a tap on a watchlist "Seen" notification, which routes the user to the Watchlist
      * history screen via the navigation extra set by
      * [com.craxiom.networksurvey.services.watchlist.WatchlistNotificationHelper].
@@ -764,43 +758,12 @@ class NetworkSurveyActivity : AppCompatActivity(), StartupDialogActions {
 
     companion object {
         private const val ACCESS_PERMISSION_REQUEST_ID = 1
-        val PERMISSIONS: Array<String>
-
-        // The BLUETOOTH_CONNECT and BLUETOOTH_SCAN permissions are only for Android 12 and above.
-        @JvmField
-        val BLUETOOTH_PERMISSIONS: Array<String>
-
-        init {
-            // Android 13+ (SDK 33) requires permission for push notifications
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                BLUETOOTH_PERMISSIONS = arrayOf(
-                    Manifest.permission.BLUETOOTH_CONNECT,
-                    Manifest.permission.BLUETOOTH_SCAN
-                )
-                PERMISSIONS = arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.READ_PHONE_STATE,
-                    Manifest.permission.POST_NOTIFICATIONS
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                BLUETOOTH_PERMISSIONS = arrayOf(
-                    Manifest.permission.BLUETOOTH_CONNECT,
-                    Manifest.permission.BLUETOOTH_SCAN
-                )
-                PERMISSIONS = arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                    Manifest.permission.READ_PHONE_STATE
-                )
-            } else {
-                BLUETOOTH_PERMISSIONS = arrayOf()
-                PERMISSIONS = arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                    Manifest.permission.READ_PHONE_STATE
-                )
-            }
-        }
+        val PERMISSIONS = arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
 
         private const val ACCESS_BACKGROUND_LOCATION_PERMISSION_REQUEST_ID = 2
     }

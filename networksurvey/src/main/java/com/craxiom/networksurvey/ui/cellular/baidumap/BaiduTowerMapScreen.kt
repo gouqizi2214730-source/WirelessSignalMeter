@@ -51,21 +51,20 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import com.craxiom.networksurvey.ui.common.AppBottomSheet
+import com.craxiom.networksurvey.ui.common.dialogs.NsConfirmationDialog
+import top.yukonga.miuix.kmp.basic.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -106,6 +105,7 @@ import com.craxiom.networksurvey.ui.main.appbar.TitleBar
 import com.craxiom.networksurvey.services.NetworkSurveyService
 import com.craxiom.networksurvey.ui.cellular.model.ServingCellInfo
 import com.craxiom.networksurvey.ui.rootdiag.RootDiagViewModel
+import com.craxiom.networksurvey.ui.rootdiag.SimSelection
 import com.craxiom.networksurvey.ui.rootdiag.mapDiagNeighbors
 import com.craxiom.networksurvey.util.CoordConverter
 import com.craxiom.networksurvey.util.SignalGrade
@@ -132,7 +132,9 @@ fun BaiduTowerMapScreen(
     val scope = rememberCoroutineScope()
     val db = remember(context) { EngineeringParamDbHelper.getInstance(context.applicationContext) }
     val pointsDb = remember(context) { MapPointDbHelper.getInstance(context.applicationContext) }
-    val updates = rememberMapMeasurements(servingCellInfo, subscriptionId)
+    val selectedSim by SimSelection.target.collectAsStateWithLifecycle()
+    val selectedSubscription = selectedSim.subscriptionId ?: subscriptionId
+    val updates = rememberMapMeasurements(servingCellInfo, selectedSubscription, selectedSim.count == 1)
     val servingStation = remember(updates?.serving) { updates?.serving?.servingCell?.toStationInfo() }
     val rootSignal = rootDiag?.signal?.collectAsStateWithLifecycle()?.value
     val singleSim = remember(context, rootSignal?.status, updates?.serving?.subscriptionId) {
@@ -141,7 +143,8 @@ fun BaiduTowerMapScreen(
         }.getOrDefault(false)
     }
     val neighborCells = remember(rootSignal, singleSim, servingStation, updates?.neighbors) {
-        if (singleSim && servingStation != null) {
+        val mapped = rootSignal?.let { it.simTagged && it.selectedSim in 1..2 } == true
+        if ((singleSim || mapped) && servingStation != null) {
             rootSignal?.mapDiagNeighbors(servingStation) ?: updates?.neighbors.orEmpty()
         } else updates?.neighbors.orEmpty()
     }
@@ -394,10 +397,10 @@ fun BaiduTowerMapScreen(
         else -> "已匹配服务小区"
     }
     val trackingLabel = when {
-        !autoTrack -> "打点已暂停"
+        !autoTrack -> "地图打点已关"
         !permissions -> "授予定位权限"
         coordinate == null || servingStation == null -> "等待打点"
-        else -> "自动打点"
+        else -> "地图自动打点"
     }
     fun toggleTracking() {
         if (permissions || !autoTrack) {
@@ -655,22 +658,20 @@ fun BaiduTowerMapScreen(
     }
 
     if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text("清空打点？") },
-            text = { Text("将删除已保存的 ${pointCount} 个打点。") },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmClear = false
-                    pointActionBusy = true
-                    scope.launch {
-                        val deleted = runCatching { MapTrack.clear(context) }.isSuccess
-                        if (deleted) pointCount = 0
-                        else Toast.makeText(context, "清空失败", Toast.LENGTH_SHORT).show()
-                        pointActionBusy = false
-                    }
-                }) { Text("清空", color = colors.error) }
+        NsConfirmationDialog(
+            title = "清空打点？",
+            message = "将删除已保存的 ${pointCount} 个打点。",
+            confirmText = "清空",
+            destructive = true,
+            onDismiss = { confirmClear = false },
+            onConfirm = {
+                pointActionBusy = true
+                scope.launch {
+                    val deleted = runCatching { MapTrack.clear(context) }.isSuccess
+                    if (deleted) pointCount = 0
+                    else Toast.makeText(context, "清空失败", Toast.LENGTH_SHORT).show()
+                    pointActionBusy = false
+                }
             },
         )
     }
@@ -829,21 +830,23 @@ internal fun Location.isRecent(): Boolean =
     SystemClock.elapsedRealtimeNanos() - elapsedRealtimeNanos in 0..30_000_000_000L
 
 @Composable
-private fun rememberMapMeasurements(initial: ServingCellInfo?, subscription: Int?): MapMeasurements? {
+private fun rememberMapMeasurements(
+    initial: ServingCellInfo?,
+    subscription: Int?,
+    allowDefault: Boolean,
+): MapMeasurements? {
     val context = LocalContext.current.applicationContext
     val updates = remember(initial, subscription) {
         MutableStateFlow(initial?.takeIf { subscription == null || it.subscriptionId == subscription }
             ?.let { MapMeasurements(it, emptySet()) })
     }
-    LifecycleResumeEffect(context, updates) {
+    LifecycleResumeEffect(context, updates, allowDefault) {
         var service: NetworkSurveyService? = null
         val listener = object : ICellularSurveyRecordListener {
             override fun onCellularBatch(cellularGroup: List<CellularRecordWrapper>, subscriptionId: Int) {
                 val preferred = subscription ?: SubscriptionManager.getDefaultDataSubscriptionId()
                     .takeIf { SubscriptionManager.isValidSubscriptionId(it) }
-                if (preferred != null && subscriptionId != preferred &&
-                    subscriptionId != com.craxiom.networksurvey.services.controller.CellularController.DEFAULT_SUBSCRIPTION_ID
-                ) return
+                if (!mapSubscriptionMatches(preferred, subscriptionId, allowDefault)) return
                 val serving = cellularGroup.mapServingCell()
                 if (serving != null) {
                     val primary = serving.toStationInfo()
@@ -851,7 +854,7 @@ private fun rememberMapMeasurements(initial: ServingCellInfo?, subscription: Int
                         .filterNot { primary != null && it.pci == primary.pci && it.channel == primary.earfcn &&
                             it.isNr == (primary.networkType == "NR") }
                         .toSet()
-                    updates.value = MapMeasurements(ServingCellInfo(serving, subscriptionId), neighbors)
+                    updates.value = MapMeasurements(ServingCellInfo(serving, preferred ?: subscriptionId), neighbors)
                 } else if (preferred != null || updates.value?.serving?.subscriptionId == subscriptionId) {
                     updates.value = null
                 }
@@ -879,6 +882,10 @@ private fun rememberMapMeasurements(initial: ServingCellInfo?, subscription: Int
 
 private data class MapMeasurements(val serving: ServingCellInfo, val neighbors: Set<MapNeighborCell>)
 
+internal fun mapSubscriptionMatches(preferred: Int?, incoming: Int, allowDefault: Boolean): Boolean =
+    preferred == incoming || allowDefault &&
+        incoming == com.craxiom.networksurvey.services.controller.CellularController.DEFAULT_SUBSCRIPTION_ID
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MapLayerSheet(
@@ -898,12 +905,11 @@ private fun MapLayerSheet(
     onClear: () -> Unit,
     onExport: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
+    AppBottomSheet(show = true, title = "地图图层", onDismissRequest = onDismiss) {
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("地图图层", style = MaterialTheme.typography.titleLarge)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = labels, onClick = onToggleLabels, label = { Text("扇区名称") })
                 FilterChip(selected = points, onClick = onTogglePoints, label = { Text("打点") })
@@ -972,9 +978,8 @@ private fun TowerSearchSheet(
             completedQuery = term
         }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
-            Text("搜索工参", style = MaterialTheme.typography.titleLarge)
+    AppBottomSheet(show = true, title = "搜索工参", onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth()) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
